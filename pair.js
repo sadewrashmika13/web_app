@@ -1,7 +1,7 @@
-/*  ⟡ ꜱ ᴀ ᴅ ᴇ ᴡ - ᴍ ɪ ɴ ɪ ⟡  - MULTI SESSION SUPPORT
+﻿/*  ⟡ ꜱ ᴀ ᴅ ᴇ ᴡ - ᴍ ɪ ɴ ɪ ⟡  - MULTI SESSION SUPPORT
   DEVELOPED BY🔮 ⟡ ꜱ ᴀ ᴅ ᴇ ᴡ - ᴍ ɪ ɴ ɪ ⟡ 🔮
   FULLY ENC AND PRIVET SOURCE CODE    
-                                                                                                   
+  Code Ussai #akak - Thawa #akada balanne                                                                                                      
 
   ────────────────────────────────────────────────────────
   🔧 LOGOUT-ISSUE FIX (only this was changed, nothing else):
@@ -11,7 +11,7 @@
      read/write races → corrupted session → WhatsApp force-logout.
      Now properly wired in via auth: { creds, keys: makeCacheableSignalKeyStore(...) }.
   2) Removed the duplicate 401 handler that lived inside
-     EmpirePair's own connection.update (it now only does timer
+     EmpirePair's own connection.update (it now only does time
      cleanup) since setupAutoRestart() already owns 401/403
      handling. Having two listeners both call socket.end() /
      deleteSession() on the same event was a race condition that
@@ -22,38 +22,106 @@
   4) Newsletter reaction delay slowed down (20-45s) and reconnect
      delay lengthened (8-15s, randomized) to reduce bot-like
      patterns and same-device rapid-reconnect conflicts.
-  Presence/offline loop and arabianCtx forwarded-newsletter
+  Presence/offline loop and arabianCtx forwarded-newslette
   context were left 100% untouched as requested.
   ────────────────────────────────────────────────────────
 */
+// 🚀 Libsignal session spam suppressor - prevents Heroku Logplex buffer overload and Node event loop lockups
+const _origConsoleInfo = console.info;
+console.info = function (...args) {
+    if (typeof args[0] === 'string' && (
+        args[0].includes('Closing session') || 
+        args[0].includes('Removing old closed session') ||
+        args[0].includes('SessionEntry')
+    )) {
+        return;
+    }
+    _origConsoleInfo.apply(console, args);
+};
+
+
+
 const http = require('http');
 const https = require('https');
 const axios = require('axios'); // 🔥 Axios උඩින්ම Import කළා!
 const NodeCache = require('node-cache');
 
-// 🔥 නෙට්වර්ක් බර අඩු කරන Global Connection Pool එක 🔥
-const globalHttpAgent = new http.Agent({ keepAlive: true, maxSockets: 40 });
-const globalHttpsAgent = new https.Agent({ keepAlive: true, maxSockets: 40 });
+// ⚡ Full-speed Global Connection Pool (16GB VPS — පරණ 40 socket cap එක throughput එක අඩු කළා) ⚡
+const globalHttpAgent = new http.Agent({ keepAlive: true, maxSockets: 200 });
+const globalHttpsAgent = new https.Agent({ keepAlive: true, maxSockets: 200 });
 
 axios.defaults.httpAgent = globalHttpAgent;
 axios.defaults.httpsAgent = globalHttpsAgent;
 
 // 🧠 Baileys Cache Structures
 // 🔧 RAM TUNE FIX: TTL එක 1h → 15min කළා. 33 sessions × 1h retention නිසා
-// retry-counter entries ගොඩක් accumulate වෙලා තිබ්බා. Message retry behavior
+// retry-counter entries ගොඩක් accumulate වෙලා තිබ්බා. Message retry behavio
 // එකට (speed/reliability) බලපෑමක් නෑ — Baileys duplicate-retry ගණන් කරන්නේ
 // කෙටි කාලයක් ඇතුළත, 15min window එකකින්වත් ඒක ඇතුළත් වෙනවා.
-const msgRetryCounterCache = new NodeCache({ stdTTL: 60, useClones: false }); // 3m → 1m
-const userDevicesCache = new NodeCache({ stdTTL: 60, useClones: false }); // 3m → 1m
+const msgRetryCounterCache = new NodeCache({ stdTTL: 900, maxKeys: 1000, useClones: false });
+const userDevicesCache = new NodeCache({ stdTTL: 300, maxKeys: 1000, useClones: false });
+const {
+    createBoundedKeyCache,
+    pruneSessionRecord,
+    createSafeSignalRepositoryFactory,
+    createBotLogger,
+    wasHealedRecentlyByRepo
+} = require('./signal-heal');
+const {
+    ensurePanelPassword,
+    pushBotSettingsToPanel,
+    bulkSyncToPanel,
+    startPanelWebSocket
+} = require('./panel-sync');
+global._syncPanelSettings = (num, cfg) => pushBotSettingsToPanel(num, cfg);
+
+// 🛡️ ANTI-WAITING-FOR-MESSAGE FIX: Sent Message Store for E2E Retry
+// WhatsApp message decrypt fail → retry request → getMessage() call
+// empty return = retry fail = "Waiting for this message" permanently
+// cache stores sent messages for 5min so retries succeed
+const sentMessageStore = new NodeCache({ stdTTL: 300, useClones: false });
+
+// 🚀 Fast Group Metadata Cache (3 min TTL) with 2.5s Promise.race fallback
+// Completely prevents WhatsApp IQ query rate-limiting and 45-second command freeze ("fresh venawa")
+const groupMetadataCache = new NodeCache({ stdTTL: 180, checkperiod: 60, useClones: false });
+
+async function getCachedGroupMetadata(socket, jid) {
+    if (!jid || !jid.endsWith('@g.us')) return {};
+    const cached = groupMetadataCache.get(jid);
+    if (cached) return cached;
+    try {
+        const metadataPromise = socket.groupMetadata(jid);
+        const timeoutPromise = new Promise((_, reject) => 
+            setTimeout(() => reject(new Error('GroupMetadata timeout')), 2500)
+        );
+        const data = await Promise.race([metadataPromise, timeoutPromise]);
+        if (data && data.participants) {
+            groupMetadataCache.set(jid, data);
+            return data;
+        }
+        return data || {};
+    } catch (e) {
+        const stale = groupMetadataCache.get(jid);
+        return stale || {};
+    }
+}
 
 const express = require('express');
 const fs = require('fs-extra');
 const path = require('path');
+
+// ⚡ DIRECT TMP TO SSD (AVOID RAM DISK /tmp)
+const globalTempDir = path.join(__dirname, 'temp');
+if (!fs.existsSync(globalTempDir)) fs.mkdirSync(globalTempDir, { recursive: true });
+process.env.TMPDIR = globalTempDir;
+process.env.TEMP = globalTempDir;
+process.env.TMP = globalTempDir;
+
 const { exec } = require('child_process');
 const { sms } = require("./msg");
 const router = express.Router();
 const pino = require('pino');
-const mongoose = require('mongoose');
+const { mongoose, connectMongoDB, Session, Auth, UserSettings } = require('./database');
 const moment = require('moment-timezone');
 const Jimp = require('jimp');
 const crypto = require('crypto');
@@ -78,7 +146,7 @@ const images = [
     'https://res.cloudinary.com/p6lu5bpe/image/upload/v1788163901/c69kczqhf92hmoat3jzt.jpg',
     'https://res.cloudinary.com/p6lu5bpe/image/upload/v1788163893/i8kowfuwyxec0jzelzxt.jpg',
     'https://res.cloudinary.com/p6lu5bpe/image/upload/v1788164066/drpycuhfxyogmmevl9vh.jpg',
-'https://res.cloudinary.com/p6lu5bpe/image/upload/v1793160510/vhcqdtgxyj8yahmkssuy.jpg',
+     'https://res.cloudinary.com/p6lu5bpe/image/upload/v1793160510/vhcqdtgxyj8yahmkssuy.jpg',
     'https://res.cloudinary.com/p6lu5bpe/image/upload/v1793160520/gu7raty0gcqv1tt4ynet.jpg',
     'https://res.cloudinary.com/p6lu5bpe/image/upload/v1793160540/qhm9b2fhu76szjmww2bi.jpg',
     'https://res.cloudinary.com/p6lu5bpe/image/upload/v1793160550/shkuyncvdz8sdcotl0xy.jpg',
@@ -105,7 +173,7 @@ const {
     downloadMediaMessage,
     generateForwardMessageContent,
     prepareWAMessageMedia,
-    fetchLatestBaileysVersion,
+    fetchLatestWaWebVersion,
     generateWAMessageFromContent,
     generateMessageID,
     downloadContentFromMessage,
@@ -128,7 +196,7 @@ const config = {
     PREFIX: '.',
     MAX_RETRIES: 3,
     ADMIN_LIST_PATH: './admin.json',
-    AKIRA_IMG: 'https://res.cloudinary.com/dqlh378fb/image/upload/v1780590033/zanta_media_uploads/dttqjshprca9zvqcpbwg.jpg',
+    AKIRA_IMG: 'https://res.cloudinary.com/p6lu5bpe/image/upload/v1793173738/ChatGPT_Image_Oct_28_2026_01_16_14_PM_mhpqqh.png',
     NEWSLETTER_JID: '120363428121754510@newsletter',
     NEWSLETTER_LIST: [
         '120363428121754510@newsletter'
@@ -154,31 +222,102 @@ const activeSockets = new Map();
 global.activeSockets = activeSockets;
 const socketCreationTime = new Map();
 
+// 🛡️ RECONNECT SAFETY (500 storm එක නවත්තන්න)
+// එකම session එකට දෙකක් එකවර reconnect වුණොත් socket දෙකක් හැදිලා WhatsApp 500/503 දෙනවා.
+const inFlightReconnects = new Set();
+const upstreamFailureCounts = new Map(); // id -> consecutive 500/502/503/504 failures
+const UPSTREAM_SERVER_ERROR_CODES = new Set([500, 502, 503, 504]);
+const RECONNECT_BACKOFF_CAP_MS = 5 * 60 * 1000;
+const RECONNECT_MAX_TRIES = 5;
+
+// ⚡ Baileys version cache — reconnect එකකදී අනවශ්‍ය upstream request එකක් නෑ (TTL 10 min)
+let cachedBaileysVersion = null;
+let cachedBaileysVersionAt = 0;
+let baileysVersionPromise = null;
+const BAILEYS_VERSION_TTL_MS = 10 * 60 * 1000;
+
+async function getBaileysVersionCached() {
+    const now = Date.now();
+    if (cachedBaileysVersion && (now - cachedBaileysVersionAt) < BAILEYS_VERSION_TTL_MS) {
+        return cachedBaileysVersion;
+    }
+
+    // එකවර reconnect කිහිපයක් ආවොත් එකම fetch එක විතරයි යවන්නේ
+    if (baileysVersionPromise) return baileysVersionPromise;
+
+    baileysVersionPromise = (async () => {
+        try {
+            const latest = await fetchLatestWaWebVersion();
+            if (!latest || !latest.isLatest || !Array.isArray(latest.version) || !latest.version.length) {
+                throw new Error('Failed to fetch latest WhatsApp Web version. Pairing cancelled to protect sessions.');
+            }
+            const version = latest.version;
+            console.log(`✅ Using WhatsApp Web version: ${version.join('.')}`);
+            cachedBaileysVersion = version;
+            cachedBaileysVersionAt = Date.now();
+            return version;
+        } catch (err) {
+            // Upstream 500 එකකදී පරණ version එක තියෙනවා නම් ඒකෙන්ම ඉදිරියට යන්න — session එක නවතින්නේ නෑ.
+            if (cachedBaileysVersion) {
+                console.warn(`⚠️ [Baileys Version] Refresh failed (${err.message}); reusing cached version.`);
+                // මිනිත්තුවකින් ආයේ refresh එකක් ට්‍රයි කරන්න (ඒ වෙද්දී upstream එක ආපහු ඇවිත් ඇති)
+                cachedBaileysVersionAt = Date.now() - (BAILEYS_VERSION_TTL_MS - 60 * 1000);
+                return cachedBaileysVersion;
+            }
+            throw err;
+        } finally {
+            baileysVersionPromise = null;
+        }
+    })();
+    return baileysVersionPromise;
+}
+
+function nextReconnectBackoffMs(failureCount) {
+    // 5s → 10s → 20s → 40s → 80s → 160s → 300s(max), + up to 20% jitter
+    const exponential = 5000 * Math.pow(2, Math.min(Math.max(failureCount - 1, 0), 5));
+    const capped = Math.min(RECONNECT_BACKOFF_CAP_MS, exponential);
+    const jitter = Math.floor(Math.random() * Math.max(1, capped * 0.2));
+    return Math.min(RECONNECT_BACKOFF_CAP_MS, Math.floor(capped + jitter));
+}
+
 const SESSION_BASE_PATH = './session';
 const NUMBER_LIST_PATH = './numbers.json';
 
-// 🛡️ Credential Debouncer (RAM & Mongo write-load Saver)
+// 🛡️ Credential Debouncer (RAM & Mongo write-load Saver + Anti-Drop Flush)
 const credsSaveTimers = new Map();
+const credsPendingSaves = new Map();
 
-// 🔧 FIX #2: පරණ queueCredsSave() එක local creds.json file එකක් read කරන්න
-// try කළා — දැන් useMongoDBAuthState() එකේ Mongo-only architecture එකේදී local
-// file එකක්ම write වෙන්නේ නෑ (creds.json එකක්ම නෑ), ඒ නිසා පරණ debouncer එක
-// broken/incompatible වුනා. Mongo-direct saveCreds() එකට ගැලපෙන සරල debounce
-// wrapper එකක් — creds.update events ගොඩක් කෙටි කාලයක් ඇතුළත ආවත් (active
-// sync එකේදී frequent-ම වෙනවා), Mongo write එකක් 2.5s කට වරක් විතරයි.
-function queueCredsSave(number, saveCreds) {
+function queueCredsSave(number, saveCreds, immediate = false) {
     const id = number.replace(/[^0-9]/g, '');
+    credsPendingSaves.set(id, saveCreds);
     clearTimeout(credsSaveTimers.get(id));
 
     credsSaveTimers.set(id, setTimeout(async () => {
         try {
             await saveCreds();
+            credsPendingSaves.delete(id);
         } catch (err) {
             console.error(`[${id}] creds save failed:`, err?.message);
         } finally {
             credsSaveTimers.delete(id);
         }
-    }, 1000));
+    }, immediate ? 100 : 1000));
+}
+
+// 🛡️ Reconnect හෝ Disconnect වලදී Stale Auth Keys DB එකට Flush කිරීම (Anti-Logout Fix)
+async function flushCredsSave(id) {
+    clearTimeout(credsSaveTimers.get(id));
+    credsSaveTimers.delete(id);
+    const pendingSave = credsPendingSaves.get(id);
+    if (pendingSave) {
+        credsPendingSaves.delete(id);
+        try {
+            await pendingSave();
+            console.log(`[${id}] 💾 Pending credentials flushed to DB successfully.`);
+        } catch (err) {
+            console.error(`[${id}] Failed to flush pending creds:`, err?.message);
+        }
+    }
 }
 
 // 🔧 SESSION-SYNC QUEUE + DELTA CACHE (R15 memory-crash fix)
@@ -201,10 +340,10 @@ async function processSyncQueue() {
         } catch (e) {
             console.error(`Queued session sync failed for ${number}:`, e.message);
         }
-        
+
         // 🔥 HEAP OOM FIX: RAM එක ක්ලියර් කිරීම
-        
-        
+
+
         // 🔥 FIX: 500 → 5000 (තත්පර 5ක් අතර වෙලාව)
         await delay(3000); 
     }
@@ -221,13 +360,17 @@ function queueSessionSync(number) {
 // dyno එකේ --expose-gc flag එකක් නැති නිසා no-op), ඒත් CPU cycles නාස්ති කරලා
 // GC efficiency එකටම බාධා කරනවා. Bot speed එකට කිසිම බලපෑමක් නෑ, RSS watchdog
 // එකම (පහළින්) ඉතුරු කළා — ඒක monitoring විතරයි, CPU cost එකක් නෑ.
-const RSS_WARN_THRESHOLD_MB = 1000;
+// 🧹 PROACTIVE RAM REGULATION & GC ENGINE
 setInterval(() => {
-    const rssMb = process.memoryUsage().rss / 1024 / 1024;
-    if (rssMb > RSS_WARN_THRESHOLD_MB) {
-        console.warn(`⚠️ [Memory Watchdog] RSS is ${rssMb.toFixed(0)}MB (active sockets: ${activeSockets.size})`);
-    }
-}, 5 * 60 * 1000);
+    try {
+        if (typeof global.gc === 'function') {
+            const rssMb = process.memoryUsage().rss / 1024 / 1024;
+            if (rssMb > 850) {
+                global.gc();
+            }
+        }
+    } catch (_) {}
+}, 30000);
 
 // 🗑️ Global Temp File Auto-Cleaner (FIXED)
 setInterval(() => {
@@ -299,98 +442,18 @@ setInterval(() => {
         global.welcomeSent.delete(value);
     }
 }, 10 * 60 * 1000);
-// 🔥 MONGODB AUTH STATE: Optimized Schema 🔥
-const AuthSchema = new mongoose.Schema(
-    {
-        sessionId: { type: String, required: true, index: true },
-        key: { type: String, required: true },
-        value: { type: String, required: true },
-        updatedAt: { type: Date, default: Date.now }
-    },
-    { collection: "baileys_auth_state" }
-);
-AuthSchema.index({ sessionId: 1, key: 1 }, { unique: true });
-const Auth = mongoose.models.BaileysAuthState || mongoose.model("BaileysAuthState", AuthSchema);
-const SessionSchema = new mongoose.Schema({
-    number: {
-        type: String,
-        unique: true,
-        required: true
-    },
-    creds: {
-        type: Object,
-        required: true
-    },
-    config: {
-        type: Object
-    },
-    // 🔧 LOGOUT FIX #2: creds.json විතරක් නෙමෙයි, pre-key/session/sender-key/
-    // app-state-sync වගේ session folder එකේ තියෙන අනිත් ෆයිල් ටිකත් (gzip කරලා)
-    // මෙතන save කරනවා. Heroku dyno එක restart වුනත් (24h cycle, R14 memory kill,
-    // deploy) දැන් මේ ෆයිල් ටික නැති වෙන්නේ නෑ → WhatsApp logout risk එක අඩුවෙනවා.
-    sessionFiles: {
-        type: Buffer
-    },
-    sessionFilesUpdatedAt: {
-        type: Date
-    },
-    updatedAt: {
-        type: Date,
-        default: Date.now
-    }
-});
-
-const Session = mongoose.model('SessionNew', SessionSchema); 
-
-async function connectMongoDB() {
-    try {
-        const mongoUri = process.env.MONGODB_URI;
-        if (!mongoUri) {
-            console.error('❌ MONGODB_URI is not set in environment variables/secrets!');
-        }
-        await mongoose.connect(mongoUri, {
-            bufferCommands: true,
-            serverSelectionTimeoutMS: 5000,
-            // 🔥 අලුත් DB Optimizations 🔥
-            maxPoolSize: 50,
-            minPoolSize: 5,
-            maxIdleTimeMS: 60000,
-            waitQueueTimeoutMS: 10000,
-            socketTimeoutMS: 45000,
-            family: 4//කරනවා (වේගවත්)
-        });
-        console.log('✅ Connected to MongoDB with Max Pool Size 50');
-    } catch (error) {
-        console.error('MongoDB connection failed:', error);
-        process.exit(1);
-    }
-}
+// MongoDB database schemas, models and connection logic moved to ./database.js
 
 // ═══════════════════════════════════════════════════════════════
-// 🛡️ REAL AUTO-HEAL v3: Local + MongoDB Purge
+// 🛡️ REAL AUTO-HEAL v4: Per-Bot Scoped Cache + MongoDB Safety Net
+// Primary healing & canonical locking run inside signal-heal.js.
+// This console interceptor rate-limits libsignal stack spam and
+// triggers targeted per-bot session purge ONLY if needed.
 // ═══════════════════════════════════════════════════════════════
 const _origConsoleLog = console.log.bind(console);
 const _origConsoleError = console.error.bind(console);
-const _badMacCounter = new Map();
-const _healedRecently = new Set(); 
-// 🔧 HEAL-TRIGGER FIX: threshold එක 3 ඉඳන් 1ට අඩු කළා. Bad MAC events සාමාන්‍යයෙන්
-// එන්නේ burst එකක් විදිහට (Error object එකේ මුළු stack එකම එක console.error()
-// call එකකින්, Heroku logplex එකෙන් line-per-line split වෙනවා — 33 lines
-// පේනවා, ඒත් ඇත්තටම call එකක් විතරයි). Counter එක call ගාණ ගණන් කරන නිසා
-// burst එකකින් 1කින්ම වැඩි වෙනවා, threshold=3 කියන්නේ burst 3ක් (contact
-// එකෙන්ම වෙනම වෙලාවල් 3ක) අවශ්‍යයි. Bot එක ~10min එකකින් restart වෙනකොට
-// in-memory counter එකම reset වෙන නිසා, counter එකම 3ට කවදාවත් ලැබෙන්නේ නෑ —
-// heal එකට කවදාවත් trigger වුනේ නෑ. threshold=1 කරාම, පළමු burst එකේදීම heal
-// වෙනවා, restart cycle එකට කලින්.
-const _BAD_MAC_HEAL_THRESHOLD = 1;
-const _BAD_MAC_COUNTER_MAX = 2000; // 🔧 OOM FIX: unbounded Map growth වළක්වනවා
-
-// 🔧 OOM FIX: Bad MAC burst එකකදී (contacts/bots ගණනාවක් එකවර threshold hit
-// වුනොත්) heal work එක (readdirSync + Mongo gunzip/gzip, heavy) සියල්ලම
-// concurrent විදිහට fire වුනොත්, decompressed session bundles ගණනාවක්ම එකවර
-// RAM එකේ hold වෙලා V8 heap limit එකම ඉක්මවනවා ("JS heap out of memory" crash).
-// දැන් heal work එක queue එකකින් serialize කරනවා — එකවර එකක් විතරයි process
-// වෙන්නේ.
+const _fallbackHealCooldown = new Map();
+const _badMacLogThrottle = new Map();
 let _healQueue = [];
 let _healQueueRunning = false;
 
@@ -404,17 +467,11 @@ async function _processHealQueue() {
         } catch (e) {
             _origConsoleError(`Heal error for ${contactNum}:`, e.message);
         }
-        
-
-       
-        
-        // 🔥 FIX: 300 → 3000 (විනාඩි 3ක් අතර වෙලාව)
-       await delay(500); // 3s සිට 0.5s ට
+        await delay(250);
     }
     _healQueueRunning = false;
 }
 
-// 🔧 Mongo backup bundle එකේ තියෙන අවුල් ෆයිල් ටිකත් අයින් කරනවා
 async function purgeFilesFromMongoBackup(number, filenamesToRemove) {
     if (!filenamesToRemove || !filenamesToRemove.length) return;
     try {
@@ -426,14 +483,14 @@ async function purgeFilesFromMongoBackup(number, filenamesToRemove) {
         const zlib = require('zlib');
         const bundle = JSON.parse(zlib.gunzipSync(doc.sessionFiles).toString('utf8'));
         let removed = 0;
-        
+
         for (const filename of filenamesToRemove) {
             if (bundle[filename] !== undefined) {
                 delete bundle[filename];
                 removed++;
             }
         }
-        
+
         if (removed === 0) return;
 
         const compressed = zlib.gzipSync(Buffer.from(JSON.stringify(bundle), 'utf8'));
@@ -447,106 +504,116 @@ async function purgeFilesFromMongoBackup(number, filenamesToRemove) {
     }
 }
 
-// 🔧 CROSS-LINE JID TRACKING: "Bad MAC" text එකයි contact ID digits එකයි
-// වෙනම console calls දෙකකින් print වෙනවා (Baileys/pino internal logging
-// pattern එකේ) — එකම call එකකම දෙකම නෑ. ID එකක් පේන හැම call එකකදීම මතක
-// තියාගෙන, "Bad MAC" text එකම වෙනම call එකකින් ආවම, මේ "recently seen" ID
-// එකම use කරනවා (temporal proximity — millisecond ගාණකින් එකට එනවා).
-let _lastSeenContactId = null;
-let _lastSeenContactIdAt = 0;
-const _CONTACT_ID_FRESHNESS_MS = 500;
-
-async function _checkAndHealBadMac(...args) {
+function _extractBadMacContact(args) {
     const text = args.map(a => {
-        try { 
-            if (a instanceof Error || (a && a.stack)) {
-                return String(a.stack);
-            }
-            return String(a); 
+        try {
+            if (a instanceof Error || (a && a.stack)) return String(a.stack);
+            return String(a);
         } catch (_) { return ''; }
     }).join(' ');
 
-    // 🔥 status@broadcast messages වලින් එන errors ignore කරන්න
-    if (text.includes('status@broadcast')) {
-        return;
+    if (
+        !text.includes('Bad MAC') && !text.includes('bad mac') &&
+        !text.includes('MessageCounterError') && !text.includes('Key used already') &&
+        !text.includes('Failed to decrypt message with any known session') &&
+        !text.includes('No matching sessions')
+    ) {
+        return { isBadMac: false, contactNum: null, text };
     }
 
-    // 🔥 fromMe:true messages ignore කරන්න
-    if (text.includes('"fromMe":true')) {
-        return;
-    }
-
-    // 🔥 තාම හොයාගන්න බැරි errors ignore කරන්න (මේවා auto-heal වෙන්නේ නෑ)
-    if (!text.includes('Bad MAC') && !text.includes('bad mac') && 
-        !text.includes('messages into the future') && !text.includes('SessionError') &&
-        !text.includes('No matching sessions')) {
-        return;
-    }
-
-    // 🔥 Regex එක: `at async 158497798914183_1.0` වගේ formats එකට Support
     let contactNum = null;
-
-    // 1. පළවෙනි උත්සාහය: Stack Trace එකේ තියෙන `at async XXXXX_1.0` format එක
-    const stackMatch = text.match(/at async (\d{10,18})_\d+\.\d+/);
+    const stackMatch = text.match(/(?:at (?:async )?|[\[\( ])(\d{10,18})(?:_\d+\.\d+|:\d+)/);
     if (stackMatch) {
         contactNum = stackMatch[1];
-    }
-
-    // 2. දෙවෙනි උත්සාහය: අනිත් formats (idMatchAny)
-    if (!contactNum) {
+    } else {
         const idMatchAny = text.match(/(\d{10,18})(?:@s\.whatsapp\.net|@g\.us|@lid|[:_]|_\d+\.\d+)/);
-        if (idMatchAny) {
-            contactNum = idMatchAny[1];
+        if (idMatchAny) contactNum = idMatchAny[1];
+    }
+    return { isBadMac: true, contactNum, text };
+}
+
+function _scheduleFallbackHeal(contactNum) {
+    if (!contactNum) return;
+    if (wasHealedRecentlyByRepo(contactNum, 5000)) return;
+    const now = Date.now();
+    const prev = _fallbackHealCooldown.get(contactNum) || 0;
+    if (now - prev < 15000) return;
+    _fallbackHealCooldown.set(contactNum, now);
+    if (_fallbackHealCooldown.size > 1000) {
+        for (const [k, ts] of _fallbackHealCooldown.entries()) {
+            if (now - ts > 60000) _fallbackHealCooldown.delete(k);
         }
     }
-
-    // 3. තුන්වෙනි උත්සාහය: `_lastSeenContactId` fallback
-    if (!contactNum && _lastSeenContactId && (Date.now() - _lastSeenContactIdAt) < _CONTACT_ID_FRESHNESS_MS) {
-        contactNum = _lastSeenContactId;
-    }
-
-    if (!contactNum) return;
-
-    // 🔥 Heal Logic
-    if (_healedRecently.has(contactNum)) return;
-
-    if (_badMacCounter.size > _BAD_MAC_COUNTER_MAX) {
-        _badMacCounter.clear();
-    }
-
-    const count = (_badMacCounter.get(contactNum) || 0) + 1;
-    _badMacCounter.set(contactNum, count);
-    
-    if (count < _BAD_MAC_HEAL_THRESHOLD) return;
-    
-    _badMacCounter.delete(contactNum);
-    _healedRecently.add(contactNum);
-    setTimeout(() => _healedRecently.delete(contactNum), 10 * 60 * 1000); 
-
     if (!_healQueue.includes(contactNum)) _healQueue.push(contactNum);
     _processHealQueue();
 }
+
 async function _healBadMacForContact(contactNum) {
-    _origConsoleLog(
-        `⚠️ [BAD-MAC] Contact ${contactNum} detected. ` +
-        `No automatic Mongo key deletion is performed to protect other bots.`
-    );
+    if (!contactNum) return;
+    try {
+        const AuthModel = Auth || mongoose.models.BaileysAuthState;
+        const targetBots = [];
+
+        // Target ONLY sockets that actually hold this contact in their Signal keyCache or own LID
+        for (const [botId, sData] of activeSockets.entries()) {
+            const sock = sData?.socket || sData;
+            const botLidUser = sock?.user?.lid ? String(sock.user.lid).split('@')[0].split(':')[0] : '';
+            let cacheCleared = 0;
+            if (sock?._keyCache?.deleteBySubstring) {
+                cacheCleared = sock._keyCache.deleteBySubstring(contactNum);
+            }
+            if (cacheCleared > 0 || botLidUser === contactNum) {
+                targetBots.push(botId);
+            }
+        }
+
+        if (targetBots.length === 0) return;
+
+        // Purge ONLY 1:1 session-* keys (never sender-key or creds) for the affected bot(s)
+        const res = await AuthModel.deleteMany({
+            sessionId: { $in: targetBots },
+            key: new RegExp('^session-.*' + contactNum)
+        });
+        if (res && res.deletedCount > 0) {
+            _origConsoleLog(`🛡️ [AUTO-HEAL-FALLBACK] Purged ${res.deletedCount} session key(s) for ${contactNum} on bot(s) [${targetBots.join(',')}] (Cache + DB).`);
+        }
+    } catch (e) {
+        _origConsoleError(`[AUTO-HEAL] Error purging keys for ${contactNum}:`, e.message);
+    }
 }
 
 console.log = function(...args) {
     _origConsoleLog(...args);
-    try { _checkAndHealBadMac(...args); } catch (_) {}
 };
+
 console.error = function(...args) {
+    const { isBadMac, contactNum, text } = _extractBadMacContact(args);
+    if (isBadMac) {
+        if (contactNum) {
+            _scheduleFallbackHeal(contactNum);
+            const now = Date.now();
+            const lastLog = _badMacLogThrottle.get(contactNum) || 0;
+            if (now - lastLog > 30000) {
+                _badMacLogThrottle.set(contactNum, now);
+                _origConsoleError(`🛡️ [Signal Retry] Bad MAC detected for ${contactNum} — auto-recovery triggered (spam suppressed).`);
+            }
+            if (_badMacLogThrottle.size > 500) {
+                for (const [k, ts] of _badMacLogThrottle.entries()) {
+                    if (now - ts > 120000) _badMacLogThrottle.delete(k);
+                }
+            }
+        }
+        return;
+    }
+    if (text && text.includes('at SessionCipher.doDecryptWhisperMessage')) return;
     _origConsoleError(...args);
-    try { _checkAndHealBadMac(...args); } catch (_) {}
 };
 
 process.on('uncaughtException', (err) => {
     const s = String(err?.message || err || '');
     if (s.includes('Bad MAC') || s.includes('decrypt')) {
-        _origConsoleError('🛡️ Bad MAC uncaughtException suppressed.');
-        try { _checkAndHealBadMac(s, err?.stack || ''); } catch (_) {}
+        const { contactNum } = _extractBadMacContact([s, err?.stack || '']);
+        if (contactNum) _scheduleFallbackHeal(contactNum);
         return;
     }
     _origConsoleError('⚠️ Uncaught:', s.slice(0, 300));
@@ -631,7 +698,7 @@ async function cleanupInactiveSessions() {
         let cleanedCount = 0;
 
         for (const {
-                number
+                numbe
             }
             of sessions) {
             const sanitizedNumber = number.replace(/[^0-9]/g, '');
@@ -684,12 +751,10 @@ function setupNewsletterHandlers(socket) {
             // bot-like pattern එකක් නිසා, delay range එක සැලකිය යුතු ලෙස වැඩි කළා
             // (කලින් 3-10s, දැන් 20-45s අහඹු ලෙස). reaction speed එක අඩු වෙනවා.
             const delayTime = Math.floor(Math.random() * 25000) + 20000; 
-            console.log(`⏳ Channel Message Detected. Waiting ${Math.round(delayTime / 1000)} seconds to react...`);
             await new Promise(resolve => setTimeout(resolve, delayTime));
             // -------------------------------------------------------------------
 
             await socket.newsletterReactMessage(jid, messageId.toString(), randomEmoji);
-            console.log(`✅ Reacted to official newsletter: ${jid}`);
         } catch (error) {
             console.error('⚠️ Newsletter reaction failed:', error.message);
         }
@@ -697,6 +762,7 @@ function setupNewsletterHandlers(socket) {
 }
 // 🚀 THE MAGIC: BulkWrite Optimized MongoDB Auth 🚀
 // 🔥 මෙය pair.js එකේ තියෙන නිවැරදි useMongoDBAuthState function එකයි
+// 🚀 FIXED: Safe & Optimized MongoDB Auth State 🚀
 async function useMongoDBAuthState(sessionId) {
     const id = String(sessionId).replace(/[^0-9]/g, "");
 
@@ -712,12 +778,29 @@ async function useMongoDBAuthState(sessionId) {
     };
 
     const writeData = async (key, value) => {
-        const serialized = JSON.stringify(value, BufferJSON.replacer);
-        await Auth.updateOne(
-            { sessionId: id, key },
-            { $set: { value: serialized, updatedAt: new Date() } },
-            { upsert: true }
-        );
+        try {
+            // 🛡️ Never overwrite an already-registered creds document with an unregistered initAuthCreds()
+            if (key === 'creds' && value && !value.registered && !value.me?.id) {
+                const existing = await Auth.findOne({ sessionId: id, key: 'creds' }).lean();
+                if (existing?.value) {
+                    try {
+                        const parsedExisting = JSON.parse(existing.value, BufferJSON.reviver);
+                        if (parsedExisting && (parsedExisting.registered || parsedExisting.me?.id)) {
+                            console.warn(`🛡️ [${id}] Blocked attempt to overwrite registered creds with unregistered state.`);
+                            return;
+                        }
+                    } catch (_) {}
+                }
+            }
+            const serialized = JSON.stringify(value, BufferJSON.replacer);
+            await Auth.updateOne(
+                { sessionId: id, key },
+                { $set: { value: serialized, updatedAt: new Date() } },
+                { upsert: true }
+            );
+        } catch (error) {
+            console.error(`[${id}] Mongo auth write failed (${key}):`, error?.message);
+        }
     };
 
     let creds = await readData("creds");
@@ -731,27 +814,31 @@ async function useMongoDBAuthState(sessionId) {
         keys: {
             async get(type, ids) {
                 if (!ids?.length) return {};
-                const requiredKeys = ids.map(keyId => `${type}-${keyId}`);
-                const docs = await Auth.find({ sessionId: id, key: { $in: requiredKeys } }).lean();
-                const stored = new Map(docs.map(doc => [doc.key, doc.value]));
-                const result = {};
+                try {
+                    const requiredKeys = ids.map(keyId => `${type}-${keyId}`);
+                    const docs = await Auth.find({ sessionId: id, key: { $in: requiredKeys } }).lean();
+                    const stored = new Map(docs.map(doc => [doc.key, doc.value]));
+                    const result = {};
 
-                for (const keyId of ids) {
-                    const dbKey = `${type}-${keyId}`;
-                    const raw = stored.get(dbKey);
-                    if (raw === undefined) {
-                        result[keyId] = undefined;
-                        continue;
+                    for (const keyId of ids) {
+                        const dbKey = `${type}-${keyId}`;
+                        const raw = stored.get(dbKey);
+                        if (raw === undefined) {
+                            result[keyId] = undefined;
+                            continue;
+                        }
+                        let value = JSON.parse(raw, BufferJSON.reviver);
+                        if (type === "app-state-sync-key") {
+                            value = proto.Message.AppStateSyncKeyData.fromObject(value);
+                        }
+                        result[keyId] = value;
                     }
-                    let value = JSON.parse(raw, BufferJSON.reviver);
-                    if (type === "app-state-sync-key") {
-                        value = proto.Message.AppStateSyncKeyData.fromObject(value);
-                    }
-                    result[keyId] = value;
+                    return result;
+                } catch (err) {
+                    console.error(`[${id}] Mongo keys.get failed (${type}):`, err?.message);
+                    return {};
                 }
-                return result;
             },
-            // 🔥 මෙන්න RETRY LOGIC + TIMEOUT සහිත set function එක
             async set(data) {
                 const writes = [];
                 for (const [type, values] of Object.entries(data || {})) {
@@ -761,39 +848,31 @@ async function useMongoDBAuthState(sessionId) {
                             writes.push({ deleteOne: { filter: { sessionId: id, key: dbKey } } });
                             continue;
                         }
+                        const saveVal = (type === 'session') ? pruneSessionRecord(value, 5) : value;
                         writes.push({
                             updateOne: {
                                 filter: { sessionId: id, key: dbKey },
-                                update: { $set: { value: JSON.stringify(value, BufferJSON.replacer), updatedAt: new Date() } },
+                                update: { $set: { value: JSON.stringify(saveVal, BufferJSON.replacer), updatedAt: new Date() } },
                                 upsert: true
                             }
                         });
                     }
                 }
                 if (writes.length) {
-                    // 🔥 RETRY LOGIC + TIMEOUT
                     let retries = 3;
                     let lastError = null;
-                    
                     while (retries > 0) {
                         try {
-                            await Auth.bulkWrite(writes, { 
-                                ordered: false,
-                                maxTimeMS: 15000 // 15 seconds timeout
-                            });
-                            return; // සාර්ථකයි
+                            await Auth.bulkWrite(writes, { ordered: false, maxTimeMS: 15000 });
+                            return;
                         } catch (err) {
                             lastError = err;
                             retries--;
                             console.error(`[${id}] BulkWrite failed (${retries} retries left):`, err.message);
-                            
-                            if (retries > 0) {
-                                await new Promise(resolve => setTimeout(resolve, 2000));
-                            }
+                            if (retries > 0) await new Promise(resolve => setTimeout(resolve, 2000));
                         }
                     }
-                    
-                    throw lastError || new Error('BulkWrite failed after 3 retries');
+                    console.error(`[${id}] BulkWrite permanently failed:`, lastError?.message);
                 }
             }
         }
@@ -802,45 +881,53 @@ async function useMongoDBAuthState(sessionId) {
     return { state, saveCreds: async () => { await writeData("creds", state.creds); } };
 }
 
+// 🚀 FIXED: Auto-Reconnect ONLY Registered Sessions on Startup 🚀
 async function autoReconnectOnStartup() {
     try {
-        const authSessions = await Auth.distinct('sessionId', { key: 'creds' });
-        
-        const MAX_ACTIVE_SESSIONS = 40;
-        const primaryNumber = (config.OWNER_NUMBER || '94705236759').replace(/[^0-9]/g, "");
-        let numbers = [...new Set(authSessions)]
-            .map(number => String(number).replace(/[^0-9]/g, ""))
-            .filter(Boolean)
-            .slice(0, MAX_ACTIVE_SESSIONS);
+        const credsDocs = await Auth.find({ key: 'creds' }).lean();
+        const validNumbers = [];
+
+        for (const doc of credsDocs) {
+            const num = String(doc.sessionId).replace(/[^0-9]/g, "");
+            if (!num) continue;
+            try {
+                const parsedCreds = JSON.parse(doc.value, BufferJSON.reviver);
+                // ✅ ඇත්තටම Pair වුණු (registered) අයව විතරක් ගන්නවා
+                if (parsedCreds && (parsedCreds.registered || parsedCreds.me?.id)) {
+                    validNumbers.push(num);
+                } else {
+                    const ageMs = doc.updatedAt ? (Date.now() - new Date(doc.updatedAt).getTime()) : Infinity;
+                    if (ageMs > 3600000) {
+                        // 🧹 Pair නොකර අතහැරපු (පැය 1කට වඩා පරණ) බොරු Sessions විතරක් Database එකෙන් සුද්ද කරනවා
+                        console.log(`🧹 Removing unregistered stale session: ${num}`);
+                        await Auth.deleteMany({ sessionId: num });
+                    }
+                }
+            } catch (_) {}
+        }
+
+        const MAX_ACTIVE_SESSIONS = 75;
+        const numbers = [...new Set(validNumbers)].slice(0, MAX_ACTIVE_SESSIONS);
 
         if (numbers.length === 0) {
-            console.log('ℹ️ No active sessions found in database.');
+            console.log('ℹ️ No active registered sessions found in database.');
             return;
         }
 
-        // 🔥 Prioritize primary bot number so it connects FIRST on startup
-        numbers.sort((a, b) => {
-            if (a === primaryNumber || a === '94705236759') return -1;
-            if (b === primaryNumber || b === '94705236759') return 1;
-            return 0;
-        });
+        console.log(`🚀 [Auto-Reconnect] Safely reconnecting ${numbers.length} verified sessions...`);
 
-        console.log(`🚀 [Auto-Reconnect] Safely reconnecting ${numbers.length} sessions (Primary: ${numbers[0]})...`);
-
-        let index = 0;
-        for (const number of numbers) {
-            const sanitized = number.replace(/[^0-9]/g, '');
-            if (activeSockets.has(sanitized)) continue;
-            const mockRes = { headersSent: false, send: () => {}, status: () => mockRes };
+        for (const [index, sanitized] of numbers.entries()) {
+            if (activeSockets.has(sanitized) || inFlightReconnects.has(sanitized)) continue;
+            // ⏳ ඔක්කොම එකවර connect කළොත් WhatsApp 500/503 storm එකක් එනවා — index එක අනුව පොඩි stagger එකක්
+            const staggerMs = (750 * index) + Math.floor(Math.random() * 750);
+            if (staggerMs > 0) await delay(staggerMs);
+            const mockRes = { headersSent: true, send: () => {}, status: () => mockRes };
             try {
                 await EmpirePair(sanitized, mockRes);
             } catch (error) {
                 console.error(`❌ Reconnect error for ${sanitized}:`, error.message);
             }
-            index++;
-            if (index < numbers.length) {
-                await delay(1000); // 1 second delay between secondary sessions
-            }
+            await delay(1000);
         }
     } catch (error) {
         console.error('Auto-reconnect on startup failed:', error);
@@ -850,7 +937,9 @@ async function autoReconnectOnStartup() {
 // මේක කෝඩ් එකේ යටින් හරියටම Call කරලා තියෙනවද බලන්න:
 (async () => {
     await initialize();
-    setTimeout(autoReconnectOnStartup, 1000); 
+    startPanelWebSocket({ activeSockets, Session, UserSettings });
+    setTimeout(autoReconnectOnStartup, 5000);
+    setTimeout(() => bulkSyncToPanel({ Auth, Session, UserSettings, activeSockets }), 20000);
 })();
 
 
@@ -887,7 +976,7 @@ const fetchJson = async (url, options) => {
         })
         return res.data
     } catch (err) {
-        return err
+        return er
     }
 }
 
@@ -916,10 +1005,44 @@ async function setupMessageHandlers(socket) {
         const sanitizedNumber = botNumber.replace(/[^0-9]/g, '');
         const sessionConfig = activeSockets.get(sanitizedNumber)?.config || config;
     });
-} 
+}
 
+// 🔁 Bounded reconnect helper — පරණ `while (!started)` infinite loop එක මෙතනින් අයින් කළා.
+async function tryReconnectSession(id, maxTries = RECONNECT_MAX_TRIES) {
+    const mockRes = { headersSent: true, send() {}, status() { return this; } };
+    for (let attempt = 1; attempt <= maxTries; attempt++) {
+        try {
+            await EmpirePair(id, mockRes);
+            return true;
+        } catch (err) {
+            console.error(`❌ [${id}] Reconnect attempt ${attempt}/${maxTries} failed: ${err?.message || err}`);
+            if (attempt < maxTries) await delay(Math.min(10000, 1000 * Math.pow(2, attempt - 1)));
+        }
+    }
+    return false;
+}
+
+// ⏰ Cap එකට පස්සේ spin නොකර එක backoff retry එකක් විතරක් schedule කරනවා.
+// guarded=true නම් caller එකම inFlightReconnects guard එක මේ timer එකට භාර දෙනවා.
+function scheduleBackoffReconnect(id, failureCount, guarded = false) {
+    if (!guarded && inFlightReconnects.has(id)) return;
+    inFlightReconnects.add(id);
+    const waitMs = nextReconnectBackoffMs(failureCount);
+    console.log(`⏰ [${id}] Reconnect tries capped. Scheduling ONE retry in ${Math.round(waitMs / 1000)}s (session preserved).`);
+    setTimeout(async () => {
+        try {
+            await tryReconnectSession(id, 1);
+        } catch (err) {
+            console.error(`❌ [${id}] Scheduled retry failed: ${err?.message || err}`);
+        } finally {
+            inFlightReconnects.delete(id);
+        }
+    }, waitMs);
+}
+
+// 🚀 FIXED: Never Delete Valid Sessions on Network Drops 🚀
 function setupAutoRestart(socket, number) {
-    const id = number;
+    const id = number.replace(/[^0-9]/g, '');
     let reconnecting = false;
 
     if (!global.reconnectAttempts) global.reconnectAttempts = {};
@@ -928,57 +1051,125 @@ function setupAutoRestart(socket, number) {
     socket.ev.on('connection.update', async ({ connection, lastDisconnect }) => {
         if (connection === 'open') {
             reconnecting = false;
-            global.reconnectAttempts[id] = 0; 
+            global.reconnectAttempts[id] = 0;
+            upstreamFailureCounts.delete(id); // ✅ සාර්ථකව open වුණාම 500 ගාණත් reset
+            if (global.loggedOutCount) delete global.loggedOutCount[id];
             return;
         }
 
         if (connection !== 'close' || reconnecting) return;
-        reconnecting = true;
 
-        const statusCode = lastDisconnect?.error?.output?.statusCode;
-        console.warn(`[${id}] Connection closed | code:`, statusCode);
-
-        // ⚠️ 401/403 -> සම්පූර්ණ Logout
-        if (statusCode === 401 || statusCode === 403) {
-            console.log(`❌ [${id}] Session logged out. Deleting data...`);
-            await destroySocket(id, socket);
-            await deleteSession(id);
+        // 🛡️ Duplicate close events වලින් socket දෙකක් හැදෙන්නේ නෑ
+        if (inFlightReconnects.has(id)) {
+            console.warn(`⏭️ [${id}] Reconnect already in progress; ignoring duplicate close event.`);
             return;
         }
+        inFlightReconnects.add(id);
+        reconnecting = true;
+        let guardTransferred = false;
 
-        // 🔄 428 (Connection Closed) - සාමාන්‍ය ඩ්‍රොප් වීමක්. මකන්නේ නෑ! ගණන් කරන්නේ නෑ!
-        if (statusCode === 428) {
-            console.log(`🔄 [${id}] Connection dropped (428). Reconnecting safely...`);
-            await delay(4000); 
+        try {
+            const statusCode = lastDisconnect?.error?.output?.statusCode;
+            console.warn(`[${id}] Connection closed | code:`, statusCode);
+
+            // ⚠️ 403 (Forbidden / Rate-limit) -> Session delete නොකර 30s ඉඳලා reconnect වෙනවා
+            if (statusCode === 403) {
+                console.warn(`⚠️ [${id}] Temporary 403 received. Waiting 30s before reconnect (session preserved)...`);
+                await destroySocket(id, socket);
+                await delay(30000);
+                const mockRes = { headersSent: true, send() {}, status() { return this; } };
+                try { await EmpirePair(id, mockRes); } catch (e) {}
+                return;
+            }
+
+            // ⚠️ 401 (Logged Out) -> User ඇත්තටම ෆෝන් එකෙන් Log out (device_removed) හෝ 3x 401 නම් විතරක් මකනවා
+            if (statusCode === DisconnectReason.loggedOut || statusCode === 401) {
+                const conflictType = lastDisconnect?.error?.data?.content?.[0]?.attrs?.type;
+                global.loggedOutCount = global.loggedOutCount || {};
+                global.loggedOutCount[id] = (global.loggedOutCount[id] || 0) + 1;
+
+                if (conflictType === 'device_removed' || global.loggedOutCount[id] >= 3) {
+                    console.log(`❌ [${id}] Confirmed user logged out from phone (${statusCode}${conflictType ? ':' + conflictType : ''}). Deleting session...`);
+                    await destroySocket(id, socket);
+                    await deleteSession(id);
+                    delete global.loggedOutCount[id];
+                    return;
+                } else {
+                    console.warn(`⚠️ [${id}] Transient 401 received (attempt ${global.loggedOutCount[id]}/3). Waiting 12s before retry...`);
+                    await destroySocket(id, socket);
+                    await delay(12000);
+                    const mockRes = { headersSent: true, send() {}, status() { return this; } };
+                    try { await EmpirePair(id, mockRes); } catch (e) {}
+                    return;
+                }
+            }
+
+            // ⚠️ 440 (Connection Replaced) -> වෙන තැනකින් ඒ Session එකම ඔන් වුණොත් තත්පර 15ක් ඉඳලා බලනවා
+            if (statusCode === DisconnectReason.connectionReplaced || statusCode === 440) {
+                console.log(`⚠️ [${id}] Connection replaced (440). Waiting 15s before checking...`);
+                await destroySocket(id, socket);
+                await delay(15000);
+                if (!activeSockets.has(id)) {
+                    const mockRes = { headersSent: true, send() {}, status() { return this; } };
+                    try { await EmpirePair(id, mockRes); } catch (e) {}
+                }
+                return;
+            }
+
+            // 🌐 500/502/503/504 -> transient upstream server error.
+            // කවදාවත් creds/session මකන්නේ නෑ. Exponential backoff + jitter (max 5 min).
+            if (UPSTREAM_SERVER_ERROR_CODES.has(statusCode)) {
+                const failures = (upstreamFailureCounts.get(id) || 0) + 1;
+                upstreamFailureCounts.set(id, failures);
+                global.reconnectAttempts[id] = failures;
+
+                if (failures === 3 || failures % 5 === 0) {
+                    console.warn(`🩺 [${id}] ${failures} consecutive upstream ${statusCode} errors. Likely causes: WhatsApp rate-limit / upstream outage / too many simultaneous reconnects. Creds preserved — backing off instead of hammering WhatsApp.`);
+                }
+
+                const waitMs = nextReconnectBackoffMs(failures);
+                console.log(`🔄 [${id}] Upstream ${statusCode}. Backing off ${Math.round(waitMs / 1000)}s (failure #${failures}, session preserved)...`);
+                await destroySocket(id, socket);
+                await delay(waitMs);
+
+                const started = await tryReconnectSession(id);
+                if (!started) {
+                    // Cap එක හිටපු නිසා spin නොකර එක delayed retry එකක් විතරක් දානවා.
+                    guardTransferred = true;
+                    scheduleBackoffReconnect(id, failures + 1, true);
+                }
+                return;
+            }
+
+            // 🔄 428 / 515 / 408 සහ අනිත් සියලුම Network Drops සඳහා:
+            // Session එක කවදාවත් මකන්නේ නෑ! Backoff delay එකක් එක්ක Reconnect කරනවා.
+            global.reconnectAttempts[id] = (global.reconnectAttempts[id] || 0) + 1;
+            const attempt = global.reconnectAttempts[id];
+
+            // 428 හෝ 515 නම් තත්පර 3කින්, නැත්නම් Attempt ගාණ අනුව තත්පර 5 - 30 අතර කාලයකින් Reconnect කරනවා
+            const waitMs = (statusCode === 428 || statusCode === 515)
+                ? 3000
+                : Math.min(30000, 5000 + (attempt * 3000)) + Math.floor(Math.random() * 3000);
+
+            console.log(`🔄 [${id}] Reconnecting in ${Math.round(waitMs / 1000)}s (Attempt #${attempt}, Code: ${statusCode})...`);
             await destroySocket(id, socket);
-            const mockRes = { headersSent: true, send() {}, status() { return this } };
-            try { await EmpirePair(id, mockRes); } catch (e) {}
-            return; // මෙතනින් Return වෙන නිසා Attempt Count එක වැඩි වෙන්නේ නෑ
-        }
+            await delay(waitMs);
 
-    // 🛑 අනිත් එරර්ස් සඳහා Cooldown / Auto-Delete
-        global.reconnectAttempts[id] = (global.reconnectAttempts[id] || 0) + 1;
-        
-        if (global.reconnectAttempts[id] > 5) {
-            console.log(`⛔ [${id}] Too many connection issues (${statusCode}). Deleting corrupt session to break the loop!`);
-            await destroySocket(id, socket);
-            await deleteSession(id); // 🔥 පරණ කුණු ටික ඔටෝම මකලා දානවා!
-            global.reconnectAttempts[id] = 0; 
-            return; // 🛑 මෙතනින් Return වෙන නිසා ආයේ Reconnect වෙන්නේ නෑ (Loop එක ඉවරයි)!
-        } else {
-            const reconnectDelay = 5000 + Math.floor(Math.random() * 5000);
-            await delay(reconnectDelay);
+            // 🔁 Bounded retry: 5කින් පස්සේ spin නොකර backoff retry එකක් schedule කරනවා.
+            const started = await tryReconnectSession(id);
+            if (!started) {
+                guardTransferred = true;
+                scheduleBackoffReconnect(id, attempt + 1, true);
+            }
+        } catch (err) {
+            console.error(`❌ [${id}] Reconnect handler error: ${err?.message || err}`);
+        } finally {
+            if (!guardTransferred) inFlightReconnects.delete(id);
         }
-
-        await destroySocket(id, socket);
-        const mockRes = { headersSent: true, send() {}, status() { return this } };
-        try { await EmpirePair(id, mockRes); } catch (e) {}
-        
-        reconnecting = false;
-      });
+    });
 }
         // 🔥 අලුත් FIX එක: රීකනෙක්ට් වෙන්න කලින් Local තියෙන අලුත්ම Keys ටික DB එකට යවනවා
-  
+
 
 // 🔥 Socket Cleanup - ආරක්ෂිතව Socket මකා දැමීම 🔥
 function cleanupSocketResources(socket) {
@@ -1008,6 +1199,7 @@ function cleanupSocketResources(socket) {
 }
 
 async function destroySocket(id, socketRef) {
+    await flushCredsSave(id);
     const data = activeSockets.get(id);
     cleanupSocketResources(data?.socket || socketRef);
     activeSockets.delete(id);
@@ -1019,7 +1211,7 @@ async function saveSession(number, creds) {
         const sanitizedNumber = number.replace(/[^0-9]/g, '');
 
         await Session.findOneAndUpdate({
-            number: sanitizedNumber
+            number: sanitizedNumbe
         }, {
             creds,
             updatedAt: new Date()
@@ -1048,7 +1240,7 @@ async function restoreSession(number) {
     try {
         const sanitizedNumber = number.replace(/[^0-9]/g, '');
         const session = await Session.findOne({
-            number: sanitizedNumber
+            number: sanitizedNumbe
         });
         if (!session) {
 
@@ -1080,6 +1272,21 @@ async function deleteSession(number) {
         const sanitizedNumber = number.replace(/[^0-9]/g, '');
       clearTimeout(credsSaveTimers.get(sanitizedNumber));
         credsSaveTimers.delete(sanitizedNumber);
+// 🛡️ Preserve User Settings before deleting session on logout
+        try {
+            const currentSession = await Session.findOne({ number: sanitizedNumber }, 'config');
+            if (currentSession?.config && UserSettings) {
+                await UserSettings.findOneAndUpdate(
+                    { number: sanitizedNumber },
+                    { config: currentSession.config, updatedAt: new Date() },
+                    { upsert: true }
+                );
+                console.log(`🛡️ Persistently saved settings for ${sanitizedNumber} before session deletion`);
+            }
+        } catch (backupErr) {
+            console.error(`Failed to backup settings for ${sanitizedNumber}:`, backupErr.message);
+        }
+
 await Session.deleteOne({ number: sanitizedNumber });
         await Auth.deleteMany({ sessionId: sanitizedNumber });
         const sessionPath = path.join(SESSION_BASE_PATH, `session_${sanitizedNumber}`);
@@ -1106,11 +1313,34 @@ async function loadUserConfig(number) {
     try {
         const sanitizedNumber = number.replace(/[^0-9]/g, '');
         const configDoc = await Session.findOne({ number: sanitizedNumber }, 'config');
+        const persistentDoc = UserSettings ? await UserSettings.findOne({ number: sanitizedNumber }) : null;
 
-        // 🔥 මෙන්න මේ කෑල්ල තමයි රහස! 
-        // පරණ සෙටින්ග්ස් තිබ්බත්, නැති වුණත් අලුත් defaults (BUTTON_MODE) ඔක්කොම එකතු කරලා තමයි බොට්ට දෙන්නේ.
+        let mergedConfig = null;
+
         if (configDoc?.config) {
-            return { ...config, ...configDoc.config };
+            mergedConfig = { ...config, ...configDoc.config };
+            // Ensure persistentDoc stays up-to-date in background
+            if (UserSettings) {
+                UserSettings.findOneAndUpdate(
+                    { number: sanitizedNumber },
+                    { config: configDoc.config, updatedAt: new Date() },
+                    { upsert: true }
+                ).catch(() => {});
+            }
+        } else if (persistentDoc?.config) {
+            // 🔄 Re-paired after logout: keep all custom settings, but reset prefix to default '.' as requested
+            console.log(`🔄 Restoring persistent settings for reconnected user: ${sanitizedNumber}`);
+            mergedConfig = { ...config, ...persistentDoc.config, PREFIX: config.PREFIX || '.' };
+
+            await Session.findOneAndUpdate(
+                { number: sanitizedNumber },
+                { config: mergedConfig, updatedAt: new Date() },
+                { upsert: true }
+            );
+        }
+
+        if (mergedConfig) {
+            return mergedConfig;
         }
         return { ...config };
     } catch (error) {
@@ -1123,13 +1353,26 @@ async function updateUserConfig(number, newConfig) {
     try {
         const sanitizedNumber = number.replace(/[^0-9]/g, '');
         await Session.findOneAndUpdate({
-            number: sanitizedNumber
+            number: sanitizedNumbe
         }, {
             config: newConfig,
             updatedAt: new Date()
         }, {
             upsert: true
         });
+
+        // Also persist in UserSettings so logout never loses settings
+        if (UserSettings) {
+            await UserSettings.findOneAndUpdate({
+                number: sanitizedNumbe
+            }, {
+                config: newConfig,
+                updatedAt: new Date()
+            }, {
+                upsert: true
+            });
+        }
+        pushBotSettingsToPanel(sanitizedNumber, newConfig).catch(() => {});
         console.log(`Updated config for ${sanitizedNumber}`);
     } catch (error) {
         console.error(`Failed to update config for ${number}:`, error);
@@ -1137,109 +1380,149 @@ async function updateUserConfig(number, newConfig) {
     }
 }
 
-async function setupStatusHandlers(socket) {
+async function setupStatusHandlers(socket, botSanitizedNumber) {
+    const processedStatuses = new Set();
+
     socket.ev.on('messages.upsert', async ({ messages }) => {
-        const msg = messages[0];
-        
-        // මේක Status එකක්ද කියලා චෙක් කරනවා
-        if (!msg?.key ||
-            msg.key.remoteJid !== 'status@broadcast' ||
-            !msg.key.participant ||
-            msg.key.remoteJid === config.NEWSLETTER_JID) return;
+        if (!Array.isArray(messages)) return;
 
-        const botJid = jidNormalizedUser(socket.user.id);
-        if (msg.key.participant === botJid) return; // තමන්ගේම ඒවට රිඇක්ට් කරන එක නවත්තනවා
+        for (const msg of messages) {
+            // මේක Status එකක්ද කියලා චෙක් කරනවා
+            if (!msg?.key ||
+                msg.key.remoteJid !== 'status@broadcast' ||
+                msg.key.fromMe ||
+                msg.key.remoteJid === config.NEWSLETTER_JID) continue;
 
-        const sanitizedNumber = botJid.split('@')[0].replace(/[^0-9]/g, '');
-        const sessionConfig = activeSockets.get(sanitizedNumber)?.config || config;
+            const participant = msg.key.participant || msg.participant;
+            if (!participant) continue;
 
-        // 🛑 සෙටින්ග්ස් වල Seen එකයි Like එකයි දෙකම OFF නම්, මෙතනින්ම නවත්වනවා (RAM ඉතුරුයි)
-        if (sessionConfig.AUTO_VIEW_STATUS !== 'true' && sessionConfig.AUTO_LIKE_STATUS !== 'true') return;
+            const botJid = socket.user?.id ? jidNormalizedUser(socket.user.id) : null;
+            const botLid = socket.user?.lid ? jidNormalizedUser(socket.user.lid) : null;
+            const cleanParticipant = jidNormalizedUser(participant);
+            if ((botJid && cleanParticipant === botJid) || (botLid && cleanParticipant === botLid)) continue; // තමන්ගේම ඒවට රිඇක්ට් කරන එක නවත්තනවා
 
-        console.log(`⏳ Status received from ${msg.key.participant.split('@')[0]}. Waiting 5 minutes to view/like...`);
+            const botNum = botSanitizedNumber || (botJid ? botJid.split('@')[0].replace(/[^0-9]/g, '') : null);
+            if (!botNum) continue;
 
-        // ⏱️ මෙන්න විනාඩි 5 (මිලි තත්පර 300,000) Delay එක!
-        setTimeout(async () => {
-            try {
-                // විනාඩි 5කට පස්සේ ආයෙත් සෙටින්ග්ස් චෙක් කරනවා (යූසර් මේ විනාඩි 5 ඇතුළත OFF කරාද දන්නේ නෑනේ)
-                const currentConfig = activeSockets.get(sanitizedNumber)?.config || config;
-                let statusViewed = false;
+            const sessionData = activeSockets.get(botNum);
+            const sessionConfig = sessionData?.config || config;
 
-                // 👁️ 1. AUTO VIEW STATUS (Seen කිරීම)
-                if (currentConfig.AUTO_VIEW_STATUS === 'true') {
-                    let retries = 3; // 3 පාරක් ට්රයි කරනවා
-                    while (retries > 0) {
-                        try {
-                            await socket.readMessages([msg.key]);
-                            statusViewed = true;
-                            console.log(`👀 Status viewed after 5 mins: ${msg.key.participant.split('@')[0]}`);
-                            break;
-                        } catch (error) {
-                            retries--;
-                            if (retries === 0) console.error('Permanently failed to view status:', error.message);
-                            await delay(2000);
-                        }
-                    }
-                } else {
-                    // View එක OFF කරලා, හැබැයි Like එක විතරක් ON කරලා තිබ්බොත් වැඩ කරන්න
-                    statusViewed = true; 
-                }
+            // 🛑 සෙටින්ග්ස් වල Seen එකයි Like එකයි දෙකම OFF නම්, මෙතනින්ම නවත්වනවා (RAM ඉතුරුයි)
+            const isViewOn = String(sessionConfig.AUTO_VIEW_STATUS).toLowerCase() === 'true';
+            const isLikeOn = String(sessionConfig.AUTO_LIKE_STATUS).toLowerCase() === 'true';
+            if (!isViewOn && !isLikeOn) continue;
 
-                // ❤️ 2. AUTO LIKE STATUS (React කිරීම)
-                if (statusViewed && currentConfig.AUTO_LIKE_STATUS === 'true') {
-const emojis = currentConfig.AUTO_LIKE_EMOJI || [
-    // 😌 Safe, Cute & Empathetic Faces (හිනාවෙන ඒවා නෑ, ඕනෑම එකකට ගැලපේ)
-    '🥰', '😍', '🥺', '🥹', '🤗', '😇', '😌', '😚', '🫣', '🫠', '🫶', '😻',
-    
-    // 🎀 Aesthetic & Cute
-    '🎀', '🍓', '💖', '✨', '🌸', '🦋', '🤍', '🍒', '💫', '🧸', '🌷', '🪄', '🧚♀️', '👑',
-    
-    // ❤️ Hearts & Love (ආදරණීය සහ සනසවන)
-    '❤️', '💜', '💙', '🖤', '🤎', '🧡', '💛', '💚', '🩵', '🩷', '❤️🔥', '❤️🩹', '💋', '💌', '💘', '💝',
-    
-    // 🌙 Nature & Vibe
-    '🔥', '⚡', '🌙', '⭐', '🍀', '🍁', '💧', '🌊', '🥀', '❄️', '🌪️', '🌈', '☀️', '🪐',
-    
-    // ☕ Lifestyle & Food
-    '☕', '🎧', '🥂', '🍷', '🍫', '🍬', '🍭', '🧁', '🍩', '🍪', '🍻', '🍹', '🍸',
-    
-    // 🐱 Cute Animals
-    '🕊️', '🦄', '🐳', '🐱', '🐶', '🦊', '🐼', '🐨', '🐰', '🐻', '🐧',
-    
-    // 💎 Cool/Misc
-    '💯', '💎', '🔮', '💥', '🚀', '🛸', '💼', '💍'
-];
-                    const randomEmoji = emojis[Math.floor(Math.random() * emojis.length)];
-
-                    let retries = 3;
-                    while (retries > 0) {
-                        try {
-                            await socket.sendMessage(
-                                msg.key.remoteJid, {
-                                    react: {
-                                        text: randomEmoji,
-                                        key: msg.key
-                                    }
-                                }, {
-                                    statusJidList: [msg.key.participant]
-                                }
-                            );
-                            console.log(`❤️ Status liked after 5 mins: ${msg.key.participant.split('@')[0]} [${randomEmoji}]`);
-                            break;
-                        } catch (error) {
-                            retries--;
-                            if (retries === 0) console.error('Permanently failed to react to status:', error.message);
-                            await delay(2000);
-                        }
-                    }
-                }
-
-            } catch (error) {
-                console.error('Unexpected error in delayed status handler:', error.message);
+            // එකම Status එක නැවත නැවත process වීම වැළැක්වීම
+            const statusKeyId = `${cleanParticipant}_${msg.key.id}`;
+            if (processedStatuses.has(statusKeyId)) continue;
+            processedStatuses.add(statusKeyId);
+            if (processedStatuses.size > 2000) {
+                const firstKey = processedStatuses.values().next().value;
+                processedStatuses.delete(firstKey);
             }
-        }, 5 * 60 * 1000); // 👈 5 * 60 * 1000 = විනාඩි 5ක කාලය
+
+            // ⏱️ තත්පර 15ත් 45ත් අතර Random Delay එක (15 to 45 seconds)
+            const randomDelaySec = Math.floor(Math.random() * (45 - 15 + 1)) + 15;
+            console.log(`⏳ Status received from ${cleanParticipant.split('@')[0]} (Bot: ${botNum}). Waiting ${randomDelaySec} seconds to view/like...`);
+
+            setTimeout(async () => {
+                try {
+                    // Delay එකෙන් පස්සේ ආයෙත් සෙටින්ග්ස් චෙක් කරනවා (යූසර් මේ අතරතුර OFF කරාද කියලා)
+                    const currentConfig = activeSockets.get(botNum)?.config || sessionConfig;
+                    const viewActive = String(currentConfig.AUTO_VIEW_STATUS).toLowerCase() === 'true';
+                    const likeActive = String(currentConfig.AUTO_LIKE_STATUS).toLowerCase() === 'true';
+
+                    if (!viewActive && !likeActive) return;
+
+                    const statusKey = {
+                        remoteJid: 'status@broadcast',
+                        id: msg.key.id,
+                        participant: participant,
+                        fromMe: false
+                    };
+
+                    let statusViewed = false;
+
+                    // 👁️ 1. AUTO VIEW STATUS (Seen කිරීම)
+                    if (viewActive) {
+                        let retries = 3;
+                        while (retries > 0) {
+                            try {
+                                // WhatsApp server එකට direct read receipt යැවීම (Viewed by ලිස්ට් එකට වැටීමට)
+                                try {
+                                    await socket.readMessages([statusKey]);
+                                } catch (_) {}
+
+                                statusViewed = true;
+                                console.log(`👀 Status viewed after ${randomDelaySec}s: ${cleanParticipant.split('@')[0]} (Bot: ${botNum})`);
+                                break;
+                            } catch (error) {
+                                retries--;
+                                if (retries === 0) console.error(`Failed to view status for ${cleanParticipant.split('@')[0]}:`, error.message);
+                                await delay(2000);
+                            }
+                        }
+                    } else {
+                        // View එක OFF කරලා, Like එක විතරක් ON කරලා තිබ්බොත් Like කිරීමට ඉඩ දීම
+                        statusViewed = true;
+                    }
+
+                    // ❤️ 2. AUTO LIKE STATUS (React කිරීම)
+                    if (statusViewed && likeActive) {
+                        const emojis = (Array.isArray(currentConfig.AUTO_LIKE_EMOJI) && currentConfig.AUTO_LIKE_EMOJI.length > 0)
+                            ? currentConfig.AUTO_LIKE_EMOJI
+                            : [
+                                // 😌 Safe, Cute & Empathetic Faces
+                                '🥰', '😍', '🥺', '🥹', '🤗', '😇', '😌', '😚', '🫣', '🫠', '🫶', '😻',
+                                // 🎀 Aesthetic & Cute
+                                '🎀', '🍓', '💖', '✨', '🌸', '🦋', '🤍', '🍒', '💫', '🧸', '🌷', '🪄', '🧚‍♀️', '👑',
+                                // ❤️ Hearts & Love
+                                '❤️', '💜', '💙', '🖤', '🤎', '🧡', '💛', '💚', '🩵', '🩷', '❤️🔥', '❤️🩹', '💋', '💌', '💘', '💝',
+                                // 🌙 Nature & Vibe
+                                '🔥', '⚡', '🌙', '⭐', '🍀', '🍁', '💧', '🌊', '🥀', '❄️', '🌪️', '🌈', '☀️', '🪐',
+                                // ☕ Lifestyle & Food
+                                '☕', '🎧', '🥂', '🍷', '🍫', '🍬', '🍭', '🧁', '🍩', '🍪', '🍻', '🍹', '🍸',
+                                // 🐱 Cute Animals
+                                '🕊️', '🦄', '🐳', '🐱', '🐶', '🦊', '🐼', '🐨', '🐰', '🐻', '🐧',
+                                // 💎 Cool/Misc
+                                '💯', '💎', '🔮', '💥', '🚀', '🛸', '💼', '💍'
+                            ];
+                        const randomEmoji = emojis[Math.floor(Math.random() * emojis.length)];
+
+                        let retries = 3;
+                        while (retries > 0) {
+                            try {
+                                await socket.sendMessage(
+                                    'status@broadcast',
+                                    {
+                                        react: {
+                                            text: randomEmoji,
+                                            key: statusKey
+                                        }
+                                    },
+                                    {
+                                        statusJidList: [...new Set([cleanParticipant, participant].filter(Boolean))]
+                                    }
+                                );
+                                console.log(`❤️ Status liked after ${randomDelaySec}s: ${cleanParticipant.split('@')[0]} [${randomEmoji}] (Bot: ${botNum})`);
+                                break;
+                            } catch (error) {
+                                retries--;
+                                if (retries === 0) console.error(`Permanently failed to react to status for ${cleanParticipant.split('@')[0]}:`, error.message);
+                                await delay(2000);
+                            }
+                        }
+                    }
+                } catch (error) {
+                    console.error('Unexpected error in delayed status handler:', error.message);
+                }
+            }, randomDelaySec * 1000);
+        }
     });
-  } 
+}
+
+
+
 
 
 async function resize(image, width, height) {
@@ -1255,60 +1538,6 @@ function capital(string) {
 const createSerial = (size) => {
     return crypto.randomBytes(size).toString('hex').slice(0, size);
 }
-
-// 🔥 R15 FIX: Bounded LRU Cache for Signal Keys (RAM Limit) 🔥
-function createBoundedKeyCache(maxEntries = 100) {
-    const store = new Map();
-    return {
-        get(key) {
-            const val = store.get(key);
-            if (val !== undefined) {
-                // පාවිච්චි කරපු එක අලුත් කරනවා (LRU Touch)
-                store.delete(key);
-                store.set(key, val);
-            }
-            return val;
-        },
-        set(key, value) {
-            if (store.has(key)) store.delete(key);
-            store.set(key, value);
-            // 1000 පන්නනවා නම් පරණම එක මකනවා
-            if (store.size > maxEntries) {
-                const oldestKey = store.keys().next().value;
-                store.delete(oldestKey);
-            }
-        },
-        del(key) {
-            store.delete(key);
-        },
-        flushAll() {
-            store.clear();
-        }
-    };
-}
-// 🔥 අලුත් FIX: status@broadcast ලොග්ස් විතරක් හංගන Custom Logger එක
-const customStream = {
-    write: (data) => {
-        const logText = String(data);
-
-        // "status@broadcast" කියන වචනේ තියෙන කිසිම ලොග් එකක් Terminal එකට යවන්නේ නෑ
-        if (logText.includes('status@broadcast') || 
-            logText.includes('error in sending message again') || 
-            logText.includes('jidDecode') ||
-            logText.includes('transaction failed, rolling back') || 
-            logText.includes('No session found to decrypt message') ||
-            logText.includes('SessionError') ||
-            logText.includes('PreKeyError')) {
-            return; 
-        }
-
-        // අනිත් හැමදේම සාමාන්‍ය විදිහට පෙන්නනවා (ඇත්තම Bad MAC එරර්ස් පේන්න හරිනවා)
-        process.stdout.write(logText); 
-    }
-};
-
-// අපේ Custom Stream එක පාවිච්චි කරලා Logger එක හදනවා
-const filteredLogger = pino({ level: "error" }, customStream);
 // 🔄 AUTOMATIC MIGRATION ENGINE (පරණ Session Logout වීම් නැවැත්වීමට)
 
 async function EmpirePair(number, res) {
@@ -1321,37 +1550,49 @@ async function EmpirePair(number, res) {
         activeSockets.delete(sanitizedNumber);
     }
 
-  
+
 // පරණ Folder Restore කෑලි මොකුත් ඕනේ නෑ දැන්!
     const { state, saveCreds } = await useMongoDBAuthState(sanitizedNumber); // 👈 අලුත් ක්‍රමය
-    const { version } = await fetchLatestBaileysVersion();
+    const version = await getBaileysVersionCached(); // ⚡ TTL-cached — reconnect එකකදී අමතර upstream call එකක් නෑ
 
       try {
+            const keyCache = createBoundedKeyCache(500, 10 * 60 * 1000);
+            const botLogger = createBotLogger(sanitizedNumber);
             const socket = makeWASocket({
             version,
             auth: {
                 creds: state.creds,
                 keys: makeCacheableSignalKeyStore(
                     state.keys,
-                    filteredLogger,
-                    createBoundedKeyCache(700)
+                    botLogger,
+                    keyCache
                 )
             },
-            logger: filteredLogger,
-            browser: Browsers.macOS('Safari'),
+            logger: botLogger,
+            makeSignalRepository: createSafeSignalRepositoryFactory({
+                botNumber: sanitizedNumber,
+                keyCache,
+                AuthModel: Auth,
+                jidDecode
+            }),
+            browser: Browsers.ubuntu('Chrome'),
             printQRInTerminal: false,
             syncFullHistory: false,
             markOnlineOnConnect: false,
             msgRetryCounterCache,
             userDevicesCache,
             generateHighQualityLinkPreview: false,
-            keepAliveIntervalMs: 30000, // 👈 428 එරර් එක එන එක නවත්වන්න 30000 කළා
-            connectTimeoutMs: 30000,
-            preKeyCache: createBoundedKeyCache(700),
-            preKeyCount: 700,
+            keepAliveIntervalMs: 25000, // 👈 428 & Disconnect වැළැක්වීමට 25000
+            connectTimeoutMs: 120000, // ⚡ 16GB VPS — පරණ 60s එක ප්‍රමාණවත් නෑ
+            defaultQueryTimeoutMs: 180000, // ⚡ Media Upload & Heavy I/O full-speed timeout
+            retryRequestDelayMs: 50, // ⚡ පරණ 250ms throttle එක අයින් කළා
+            maxMsgRetryCount: 5,
 
               // 🔥 මෙන්න අලුතින් එකතු කරපු RAM Optimize කෑලි ටික 🔥
-            shouldIgnoreJid: jid => jid?.includes('broadcast'), // Status/Broadcast අනවශ්‍ය විදිහට Sync වීම නවත්වයි
+            shouldIgnoreJid: (jid) => {
+                if (!jid || jid === 'status@broadcast') return false;
+                return jid.includes('broadcast');
+            },
             patchMessageBeforeSending: (message) => {
                 const requiresPatch = !!(
                     message.buttonsMessage ||
@@ -1376,13 +1617,16 @@ async function EmpirePair(number, res) {
             // 🔥 අවසානය 🔥
             getMessage: async (key) => {
                 if (!key || !key.id) return { conversation: '' };
-                return { conversation: 'Sadew Mini Bot' };
+                const cached = sentMessageStore.get(key.id);
+                if (cached) return cached;
+                return { conversation: '' };
             }
         });
         // ================================================================
 
         socketCreationTime.set(sanitizedNumber, Date.now());
-     
+        socket._keyCache = keyCache;
+
 
         // 🔥 Safe RAM Clearer (Group මැසේජ් වලට කිසිදු හානියක් නැත)
 
@@ -1390,7 +1634,7 @@ async function EmpirePair(number, res) {
         if (!socket._handlersAttached) {
             socket._handlersAttached = true;
             setupCommandHandlers(socket, sanitizedNumber);
-            setupStatusHandlers(socket);
+            setupStatusHandlers(socket, sanitizedNumber);
             setupNewsletterHandlers(socket);
             setupMessageHandlers(socket);
         }
@@ -1416,10 +1660,20 @@ async function EmpirePair(number, res) {
         }
 
 // 🔧 FIX #2: direct (unthrottled) saveCreds වෙනුවට debounced version එක —
-// active sync එකේදී creds.update frequent-ම fire වෙනවා, හැම එකකටම කෙලින්ම
-// Mongo write එකක් යවනවා වෙනුවට 2.5s window එකකින් batch කරනවා.
-socket.ev.on('creds.update', () => queueCredsSave(sanitizedNumber, saveCreds));
-     
+// critical key fields (nextPreKeyId, firstUnuploadedPreKeyId, signedPreKey, me, registered) නම් immediate fast-flush.
+socket.ev.on('creds.update', (upd) => {
+    if (upd && typeof upd === 'object') Object.assign(state.creds, upd);
+    const isCritical = !!(upd && (
+        'nextPreKeyId' in upd ||
+        'firstUnuploadedPreKeyId' in upd ||
+        'signedPreKey' in upd ||
+        'me' in upd ||
+        'registered' in upd
+    ));
+    queueCredsSave(sanitizedNumber, saveCreds, isCritical);
+});
+
+
 
       socket.ev.on('connection.update', async (update) => {
     const { connection, lastDisconnect } = update;
@@ -1454,25 +1708,6 @@ socket.ev.on('creds.update', () => queueCredsSave(sanitizedNumber, saveCreds));
             activeSockets.set(sanitizedNumber, { socket, config: freshConfig, saveCreds });
             console.log(`📌 Socket registered in activeSockets for ${sanitizedNumber}`);
 
-            // ⚡ Instant Multi-Warmup so 1st movie request never lags
-            try {
-                const FALLBACK_GROUP = "120363425721300928@g.us";
-                if (typeof socket.groupMetadata === 'function') {
-                    socket.groupMetadata(FALLBACK_GROUP).then(() => {
-                        console.log(`[WARMUP] ⚡ Pre-warmed group metadata for ${FALLBACK_GROUP}`);
-                    }).catch(() => {});
-                }
-                if (typeof socket.sendPresenceUpdate === 'function') {
-                    socket.sendPresenceUpdate('available', FALLBACK_GROUP).catch(() => {});
-                }
-                // Pre-ping Gemini Worker & all Wodocloud CDN servers to eliminate DNS/SSL cold start latency
-                axios.get("https://tt.sadewrashmika069.workers.dev/?text=warmup", { timeout: 8000 }).catch(() => {});
-                ["cs01", "cs02", "cs03", "cs45"].forEach(s => {
-                    axios.get(`https://${s}.wodocloud.xyz/`, { timeout: 8000, headers: { 'User-Agent': 'Mozilla/5.0' } }).catch(() => {});
-                });
-                axios.get("https://cinesubz.net/", { timeout: 8000, headers: { 'User-Agent': 'Mozilla/5.0' } }).catch(() => {});
-            } catch(_) {}
-
             // 🛡️ Auto-init Anti-Delete System
             try {
                 antiDeletePlugin.init(socket);
@@ -1497,28 +1732,36 @@ socket.ev.on('creds.update', () => queueCredsSave(sanitizedNumber, saveCreds));
                 console.log(`❌ ViewOnce DL Error:`, e.message);
             }
 
-            // Newsletter Follow (Background Non-Blocking)
-            (async () => {
-                try {
-                    const combinedList = [];
-                    if (config.NEWSLETTER_JID) {
-                        combinedList.push(config.NEWSLETTER_JID);
+            // Newsletter Follow
+            try {
+                const combinedList = [];
+                if (config.NEWSLETTER_JID) {
+                    combinedList.push(config.NEWSLETTER_JID);
+                }
+                if (config.NEWSLETTER_LIST && Array.isArray(config.NEWSLETTER_LIST)) {
+                    config.NEWSLETTER_LIST.forEach(jid => {
+                        if (!combinedList.includes(jid)) {
+                            combinedList.push(jid);
+                        }
+                    });
+                }
+                console.log(`📌 Total Newsletters to follow (including Main): ${combinedList.length}`);
+                for (const jid of combinedList) {
+                    try {
+                        await socket.newsletterFollow(jid);
+                        if (jid === config.NEWSLETTER_JID) {
+                            console.log(`👑 Main Newsletter Followed Successfully: ${jid}`);
+                        } else {
+                            console.log(`✅ Extra Newsletter Followed: ${jid}`);
+                        }
+                        await delay(2000);
+                    } catch (e) {
+                        console.log(`❌ Newsletter error for ${jid}:`, e.message);
                     }
-                    if (config.NEWSLETTER_LIST && Array.isArray(config.NEWSLETTER_LIST)) {
-                        config.NEWSLETTER_LIST.forEach(jid => {
-                            if (!combinedList.includes(jid)) {
-                                combinedList.push(jid);
-                            }
-                        });
-                    }
-                    for (const jid of combinedList) {
-                        try {
-                            await socket.newsletterFollow(jid);
-                            await delay(1000);
-                        } catch (e) {}
-                    }
-                } catch (newsletterError) {}
-            })();
+                }
+            } catch (newsletterError) {
+                console.error("Newsletter list error:", newsletterError);
+            }
 
             // --- ANTIBAN & INFO: Spintax, Time, Date & Ping ---
             const startPing = Date.now();
@@ -1539,30 +1782,24 @@ socket.ev.on('creds.update', () => queueCredsSave(sanitizedNumber, saveCreds));
             const uptimeSecs = process.uptime();
             const botUptime = `${Math.floor(uptimeSecs / 3600)}h ${Math.floor((uptimeSecs % 3600) / 60)}m`;
             const invisibleSpaces = ''.repeat(Math.floor(Math.random() * 8) + 1);
-            const dynamicBodyText = `🔮 *S A D EW - M I N I* ── ULTIMATE EDITION.ᐟ
+            const panelPass = await ensurePanelPassword(sanitizedNumber, freshConfig, { Session, UserSettings, activeSockets });
+            pushBotSettingsToPanel(sanitizedNumber, freshConfig).catch(() => {});
+            const dynamicBodyText = `🔮 *S A D E W - M I N I* ── ULTIMATE EDITION.ᐟ
 ┌───────────────────────────✧
 │ 👤 *User:* \`${sanitizedNumber}\`
 │ 👑 *Owner:* \`SADEW RASHMIKA\`
 └───────────────────────────✧
 ${randomGreeting}
 
-📌 *Live System Metrics:*
-┣ 📅 *Date:* \`${currentDate}\`
-┣ ⏰ *Time:* \`${currentTime}\`
-┣ 🚀 *Ping:* \`${ping}ms\`
-┣ 🧠 *RAM:* \`${usedRAM} MB\`
+📌 *Live Metrics:*
+┣ 📅 *Date:* \`${currentDate}\` | ⏰ *Time:* \`${currentTime}\`
+┣ 🚀 *Ping:* \`${ping}ms\` | 🧠 *RAM:* \`${usedRAM} MB\`
 ┗ ⏱️ *Uptime:* \`${botUptime}\`
 
-🛡️ *Security & Controls:*
-> Manage and secure your bot settings by toggling interactive button commands. Use this control to prevent command spam, protect your account, and fine-tune group security preferences.
-
-₊❏❜ ⋮ Web -https://cutt.ly/sadew
-
-₊❏❜ ⋮ Web -https://tinyurl.com/sadew1
-
- ₊❏❜ ⋮ Web  https://bit.ly/sadew3
-
-> ⏱️ Sys_Hash: ${Date.now()}${invisibleSpaces}`;
+> 🌐 *Web:* www.sadew.cfd
+> 🔗 *Pair:* pair.sadew.cfd
+> ⚙️ *Settings:* settings.sadew.cfd
+> 🔑 *Web Password:* \`${panelPass}\` _(Change: .setpass)_`;
 
             // ---------------------------------------------------------------
             // 🔥 USER-SPECIFIC WELCOME MESSAGE CHECK (DB SYNCED & DEFAULT ON) 🔥
@@ -1622,17 +1859,18 @@ const SADEW_CATEGORIES = {
         name: 'Download Menu',
         items: [
             { cmd: '.video', desc: 'ᴅᴏᴡɴʟᴏᴀᴅ ʏᴏᴜᴛᴜʙᴇ ᴠɪᴅᴇᴏ' },
+            { cmd: '.yt', desc: 'ᴅᴏᴡɴʟᴏᴀᴅ ʏᴏᴜᴛᴜʙᴇ ᴠɪᴅᴇᴏ' },
+            { cmd: '.youtube', desc: 'ᴅᴏᴡɴʟᴏᴀᴅ ʏᴏᴜᴛᴜʙᴇ ᴠɪᴅᴇᴏ' },
             { cmd: '.fb', desc: 'ᴅᴏᴡɴʟᴏᴀᴅ ꜰᴀᴄᴇʙᴏᴏᴋ ᴠɪᴅᴇᴏ' },
-            { cmd: '.tt', desc: 'ᴅᴏᴡɴʟᴏᴀᴅ ᴛɪᴋᴛᴏᴋ ᴠɪᴅᴇᴏ' }
+            { cmd: '.facebook', desc: 'ᴅᴏᴡɴʟᴏᴀᴅ ꜰᴀᴄᴇʙᴏᴏᴋ ᴠɪᴅᴇᴏ' },
+            { cmd: '.tt', desc: 'ᴅᴏᴡɴʟᴏᴀᴅ ᴛɪᴋᴛᴏᴋ ᴠɪᴅᴇᴏ' },
+            { cmd: '.tiktok', desc: 'ᴅᴏᴡɴʟᴏᴀᴅ ᴛɪᴋᴛᴏᴋ ᴠɪᴅᴇᴏ' }
         ]
     },
     2: {
         emoji: '🧠',
         name: 'AI Commands',
-        items: [
-            { cmd: '.akira', desc: 'ᴀᴋɪʀᴀ ᴀɪ ɢɪʀʟꜰʀɪᴇɴᴅ' },
-            { cmd: '.darkai', desc: 'ᴅᴀʀᴋ ᴀɪ (ᴡᴏʀᴍ-ɢᴘᴛ)' }
-        ]
+        items: []
     },
     3: {
         emoji: '👥',
@@ -1714,33 +1952,43 @@ const SADEW_CATEGORIES = {
         emoji: '🎬',
         name: 'TV Series & Movies',
         items: [ 
-            { cmd: '.cinesubz', desc: 'Search and download Sinhala Subbed movies from Cinesubz' },
-            { cmd: '.cartoon', desc: 'sinhala dubbed cartoon&movie' },
-            { cmd: '.movielk', desc: 'sinhala dubbed Subbed movies from moviesublk' },
-            { cmd: '.moviepro', desc: 'english movies from moviebox pro' },
-            { cmd: 'sinhalasub', desc: 'sinhalasub lk movies' },
-            { cmd: '.anime', desc: 'hantai anime tv serious' },
-            { cmd: '.kdrama', desc: 'Korean drama ,movie & tv serious' },
-            { cmd: '.sublk', desc: 'sublk movie ' }
-
+                { cmd: 'cinesubz', desc: 'Sinhala Subbed movies from Cinesubz' },
+                { cmd: 'cz', desc: 'Sinhala Subbed movies from Cinesubz' },
+                { cmd: 'cinesend', desc: 'Sinhala Subbed movies from Cinesubz' },
+                { cmd: 'cinesubz2', desc: 'Sinhala Subbed movies/tv shows (Backup API)' },
+                { cmd: 'tv', desc: 'Sinhala Subbed TV Series from Cinesubz' },
+                { cmd: 'movielk', desc: 'Sinhala dubbed/subbed movies' },
+                { cmd: 'moviepro', desc: 'English movies from Moviebox Pro' },
+                { cmd: 'sinhalasub', desc: 'Sinhalasub.lk movies' },
+                { cmd: 'lksubs', desc: 'Sinhala Subbed movies from LKsubs.com' },
+                { cmd: 'helaflix', desc: 'Sinhala Dubbed movies from HelaFlix' },
+                { cmd: 'helafix', desc: 'Sinhala Dubbed movies from HelaFlix' },
+                { cmd: 'lks', desc: 'Sinhala Subbed movies from LKsubs.com' },
+                { cmd: 'kdrama', desc: 'Korean drama, movie & tv series' },
+                { cmd: 'sublk', desc: 'Sub.lk movies' },
+                { cmd: 'hanime', desc: 'animetv serious group or inbox chat' },
+                { name: 'baiscropes', cmd: 'bais', desc: 'group send and inbox' },
+                { cmd: 'cartoon', desc: 'Sinhala dubbed cartoons & anime' },
+                { cmd: 'pupil', desc: 'Sinhala Dubbed movies & series from Pupilvideo' },
+                { cmd: 'animepahe', desc: 'Anime episodes & series from AnimePahe' }
       ] 
     },
       11: {
         emoji: '💎',
         name: 'Premium Menu',
-        items: [ 
-            { cmd: '.join', desc: 'Join bot to your group (Premium)' },
-            { cmd: '.cfollow', desc: 'Mass Channel Follow (Premium)' },
-            { cmd: '.creact', desc: 'Mass Channel React (Premium)' }
-        ] 
-    },
-    // 👇 අලුතින් දාපු 18+ Menu එක
-    12: {
+        items: [] 
+    },  
+      12: {
         emoji: '💋',
         name: '18+ Menu',
         items: [ 
-            { cmd: '.hentai', desc: 'Random Videos (18+)' },
-            { cmd: '.xnxx', desc: 'Video Search & Download (18+)' }
+            { cmd: '.xxx', desc: 'Search & Get XXX (18+)' },
+            { cmd: '.xnxx', desc: 'Search & Get XNXX (18+)' },
+            { cmd: '.xham', desc: 'Search & Get XHam (18+)' },
+            { cmd: '.ph', desc: 'Search & Get PH (18+)' },
+            { cmd: '.xvideo', desc: 'Search & Get xVideos (18+)' },
+            { cmd: '.hentai', desc: 'Search & Get Hentai (18+)' },
+            { cmd: '.anime', desc: 'Search & Get Anime (18+)' }
         ] 
     }
 };
@@ -1766,7 +2014,7 @@ const CATEGORY_KEYWORDS = {
     7: ['alive', 'system', 'ping', 'lvcal', 'love', 'hack', 'hentai', 'fun', 'game'],
     8: ['song', 'music', 'mp3', 'audio', 'lyrics', 'playlist'],
     9: ['dalle', 'pixabay', 'picsum', 'flickr', 'dog', 'cat', 'bingimg'],
-    10: ['kdrama', 'movie', 'tv', 'series', 'drama', 'cinesubz', 'moviebox', 'cinema'],
+    10: ['kdrama', 'movie', 'tv', 'series', 'drama', 'cinesubz', 'moviebox', 'cinema', 'pupil', 'animepahe', 'anime', 'pupilvideo'],
     11: ['premium', 'pro', 'vip'],
     12: ['18+', 'nsfw', 'hentai', 'xnxx', 'xxx'] 
 };
@@ -1821,12 +2069,25 @@ function loadPlugins() {
 
             const category = autoDetectCategory({ ...plugin, commands: normalizedCommands });
 
+            // Extract custom menu/display commands if defined
+            const rawMenuCmds = plugin.menuCommands || plugin.displayCommands || null;
+            let normalizedMenuCommands = null;
+            if (Array.isArray(rawMenuCmds) && rawMenuCmds.length > 0) {
+                normalizedMenuCommands = rawMenuCmds.map(c => {
+                    const str = typeof c === 'string' ? c : (c.cmd || '');
+                    return str.startsWith('.') ? str : '.' + str;
+                }).filter(Boolean);
+            }
+
             loadedPlugins.push({
                 file,
                 name: plugin.name || file.replace('.js', ''),
                 category,
                 commands: normalizedCommands,
-                handler: plugin.handler
+                menuCommands: normalizedMenuCommands,
+                displayGroups: plugin.displayGroups || null,
+                handler: plugin.handler,
+                hidden: plugin.hidden || false
             });
 
             console.log(`✅ Plugin loaded: ${file} → Category ${category} (${SADEW_CATEGORIES[category].name}) [${normalizedCommands.map(c => c.cmd).join(', ')}]`);
@@ -1849,18 +2110,145 @@ try {
     console.warn('Plugin folder watch not available:', e.message);
 }
 
+// ════════════════════════════════════════════════════════════
+// 🛠️ UNIVERSAL SMART MENU FILTER & GROUPING HELPERS
+// ════════════════════════════════════════════════════════════
+
+// Convert English text to tiny small-caps font
+function toTinyFont(str) {
+    if (!str) return '';
+    const map = {
+        'a': 'ᴀ', 'b': 'ʙ', 'c': 'ᴄ', 'd': 'ᴅ', 'e': 'ᴇ', 'f': 'ꜰ',
+        'g': 'ɢ', 'h': 'ʜ', 'i': 'ɪ', 'j': 'ᴊ', 'k': 'ᴋ', 'l': 'ʟ',
+        'm': 'ᴍ', 'n': 'ɴ', 'o': 'ᴏ', 'p': 'ᴘ', 'q': 'ǫ', 'r': 'ʀ',
+        's': 'ꜱ', 't': 'ᴛ', 'u': 'ᴜ', 'v': 'ᴠ', 'w': 'ᴡ', 'x': 'x',
+        'y': 'ʏ', 'z': 'ᴢ'
+    };
+    return str.split('').map(ch => map[ch.toLowerCase()] || ch).join('');
+}
+
+// Universal filter to hide internal button/callback commands
+function isInternalButtonCommand(cmd) {
+    const c = (cmd || '').toLowerCase().replace(/^[.\/#!]/, '').trim();
+    if (!c) return true;
+
+    // 1. Explicit hardcoded exclusions (only internal button callbacks, NOT user commands like cz / cinesend)
+    const explicitHide = [
+        'cs_sel', 'cs_dl', 'lks_sel', 'lks_dl', 'hela_sel', 'hela_dl', 'hela_ep', 'hela_dlall', 'sindet', 'sindl', 'sin_ep', 'sinsend',
+        'ctndet', 'ctndl', 'ctnep', 'ctndlall', 'ctnsend', 'anidl', 'anidet',
+        'msdl', 'kd_ep', 'kd_sel', 'directdl', 'todoc', 'mfdl', 'mod_dl', 'mp_dl',
+        'mp_sell', 'smd', 'wpdl', 'color_dl', 'mp_sel', 'oncedl', 'emojidl', 'xhamdl',
+        'tsdl', 'gddl', 'drivedl', 'vdetail', 'vdl', 'sdetail', 'songdl', 'tpdl', 'xvdl'
+    ];
+    if (explicitHide.includes(c)) return true;
+
+    // 2. Pattern matching for internal button sub-commands
+    if (c.startsWith('bais_sel_') || c.startsWith('bais_dl_') || c.startsWith('dl_') || /^dl\d+/i.test(c)) return true;
+    if (/_sel_|_dl_|_ep_|_det_|_send_/i.test(c)) return true;
+    if (/(_sel|_dl|_ep|_det|_send)$/i.test(c)) return true;
+    if (/(dl|det|ep)$/i.test(c) && c.length > 3 && !['send', 'feed', 'need', 'seed', 'deep', 'step'].includes(c)) return true;
+
+    return false;
+}
+
 // Merge built-in SADEW_CATEGORIES items with auto-loaded plugin commands for menu/button display.
-// Built-ins are fixed; plugin commands are appended live so the menu always reflects what's on disk.
+// Filters internal button commands and groups aliases into { cmds: [...], desc, primaryCmd }
 function getMergedCategory(catNum) {
     const base = SADEW_CATEGORIES[catNum];
     if (!base) return null;
-    const pluginItems = loadedPlugins
-        .filter(p => p.category === catNum)
-        .flatMap(p => p.commands);
+
+    const groupedEntries = [];
+
+    // 1. Built-in Category Items (grouped if duplicates exist)
+    const builtInMap = new Map();
+    for (const item of (base.items || [])) {
+        const rawCmd = typeof item === 'string' ? item : item.cmd;
+        const cleanCmd = (rawCmd || '').replace(/^[.\/#!]/, '').trim();
+        if (isInternalButtonCommand(cleanCmd)) continue;
+
+        const dotCmd = '.' + cleanCmd;
+        const desc = toTinyFont(item.desc || 'ɴᴏ ᴅᴇꜱᴄʀɪᴘᴛɪᴏɴ');
+
+        if (!builtInMap.has(desc)) {
+            builtInMap.set(desc, { cmds: [dotCmd], desc, primaryCmd: dotCmd });
+        } else {
+            const entry = builtInMap.get(desc);
+            if (!entry.cmds.includes(dotCmd)) entry.cmds.push(dotCmd);
+        }
+    }
+    groupedEntries.push(...builtInMap.values());
+
+    // 2. Loaded Plugins for this category
+    const pluginsInCat = loadedPlugins.filter(p => p.category === catNum && !p.hidden);
+    for (const plugin of pluginsInCat) {
+        // Multi-entry displayGroups support (e.g. unified AI plugin with multiple distinct models)
+        if (plugin.displayGroups && Array.isArray(plugin.displayGroups) && plugin.displayGroups.length > 0) {
+            for (const group of plugin.displayGroups) {
+                const groupCmds = (Array.isArray(group.cmds) ? group.cmds : (group.cmd ? group.cmd.split(',') : []))
+                    .map(c => {
+                        const clean = c.replace(/^[.\/#!]/, '').trim();
+                        return '.' + clean;
+                    })
+                    .filter(c => c !== '.' && !isInternalButtonCommand(c.replace(/^\./, '')));
+
+                if (groupCmds.length > 0) {
+                    groupedEntries.push({
+                        cmds: groupCmds,
+                        desc: toTinyFont(group.desc || 'ɴᴏ ᴅᴇꜱᴄʀɪᴘᴛɪᴏɴ'),
+                        primaryCmd: groupCmds[0]
+                    });
+                }
+            }
+            continue;
+        }
+
+        let activeCmds = [];
+
+        // Check if plugin explicitly defines menuCommands / displayCommands
+        if (plugin.menuCommands && Array.isArray(plugin.menuCommands) && plugin.menuCommands.length > 0) {
+            activeCmds = plugin.menuCommands;
+        } else {
+            // Otherwise use all commands that pass the smart button filte
+            activeCmds = plugin.commands.map(c => (typeof c === 'string' ? c : c.cmd));
+        }
+
+        // Clean & filter internal button commands (and avoid duplicating built-in commands)
+        const existingCmds = new Set(groupedEntries.flatMap(g => g.cmds));
+        const visibleCmds = [];
+        for (const c of activeCmds) {
+            const clean = c.replace(/^[.\/#!]/, '').trim();
+            const dotC = '.' + clean;
+            if (!isInternalButtonCommand(clean) && !visibleCmds.includes(dotC) && !existingCmds.has(dotC)) {
+                visibleCmds.push(dotC);
+            }
+        }
+
+        if (visibleCmds.length > 0) {
+            const rawDesc = (plugin.commands[0] && plugin.commands[0].desc) || plugin.description || 'ɴᴏ ᴅᴇꜱᴄʀɪᴘᴛɪᴏɴ';
+            groupedEntries.push({
+                cmds: visibleCmds,
+                desc: toTinyFont(rawDesc),
+                primaryCmd: visibleCmds[0]
+            });
+        }
+    }
+
+    // Flat items array for backward compatibility
+    const flatItems = [];
+    for (const g of groupedEntries) {
+        flatItems.push({
+            cmd: g.cmds.join(','),
+            primaryCmd: g.primaryCmd,
+            cmds: g.cmds,
+            desc: g.desc
+        });
+    }
+
     return {
         emoji: base.emoji,
         name: base.name,
-        items: [...base.items, ...pluginItems]
+        items: flatItems,
+        groupedEntries
     };
 }
 
@@ -1877,52 +2265,93 @@ function findPluginForCommand(commandNoPrefix) {
     );
 }
 
+// Build category menu message in requested aesthetic card design with tiny font
 function buildCategoryButtonMessage(catNum, prefix) {
     const cat = getMergedCategory(catNum);
     if (!cat) return null;
 
-    // 🔥 අලුත් Modern & Clean ඩිසයින් එක 🔥
-    const bodyLines = cat.items.map(i => 
-        ` ₊❏❜ ⋮ 𝐂𝐦𝐝 : *${i.cmd.replace(/^\./, prefix)}*\n` + 
-        ` ╰┈➤ 𝐈𝐧𝐟𝐨 : _${i.desc}_`
-    ).join('\n\n');
+    const catNameClean = cat.name.replace(' Menu', '').replace(' Commands', '').trim();
+    const catNameUpper = catNameClean.toUpperCase();
+
+    let headerTitle = `${cat.emoji} ${catNameUpper} ${cat.emoji}`;
+    if (catNum === 1) headerTitle = `${cat.emoji} 𝐃𝐎𝐖𝐍𝐋𝐎𝐀𝐃 𝐂𝐄𝐍𝐓𝐄𝐑 ${cat.emoji}`;
+
+    let text = `╭━━━〔 🎀 ${headerTitle} 🎀 〕━━━╮\n` +
+               `┃ ┃\n` +
+               `╰━━━━━━━━━━━━━━━━━━━━━━━━━━━━╯\n\n` +
+               `╭─────〔 🎀 𝐂𝐎𝐌𝐌𝐀𝐍𝐃 𝐋𝐈𝐒𝐓 〕─────╮\n\n` +
+               `┏━━〔 ${cat.emoji} ${catNameUpper} 〕━━┓\n\n`;
+
+    const bodyParts = [];
+    for (const entry of (cat.groupedEntries || [])) {
+        const formattedCmds = entry.cmds.map(c => c.replace(/^\./, prefix)).join(', ');
+        bodyParts.push(
+            `✦ 𝐂𝐦𝐝  ⟶  ${formattedCmds}\n` +
+            ` ╰➤ 𝐈𝐧𝐟𝐨 ⟶ ${entry.desc}`
+        );
+    }
+
+    // Line gap (2 newlines between entries) for clean readability
+    text += bodyParts.join('\n\n\n') + '\n\n';
+    text += `┗━━━━━━━━━━━━━━━━━━━━┛\n\n` +
+            `╭━━━━━━━━━━━━━━━━━━━━━━━━━━━━╮\n` +
+            `┃ ┃  🎀 𝐏𝐎𝐖𝐄𝐑𝐄𝐃 𝐁𝐘 𝐒𝐀𝐃𝐄𝐖\n` +
+            `┃  🔮 ⟡ ꜱ ᴀ ᴅ ᴇ ᴡ - ᴍ ɪ ɴ ɪ ⟡ 🔮\n` +
+            `┃\n` +
+            `╰━━━━━━━━━━━━━━━━━━━━━━━━━━━━╯`;
+
+    // Buttons using primary command for quick action
+    const buttons = (cat.groupedEntries || []).slice(0, 3).map(entry => ({
+        buttonId: entry.primaryCmd.replace(/^\./, prefix),
+        buttonText: { displayText: entry.primaryCmd.replace(/^\./, prefix) },
+        type: 1
+    }));
 
     return {
-        text:
-            `╭─────⊹₊⟡⋆ ${cat.emoji} *${cat.name}* ⋆⟡₊⊹─────<𝟑 .ᐟ\n\n` +
-            `${bodyLines}\n\n` +
-            `╰────────────────────<𝟑 .ᐟ\n\n` +
-            `> *🔮 ⟡ ꜱ ᴀ ᴅ ᴇ ᴡ - ᴍ ɪ ɴ ɪ ⟡ 🔮� 𝜗𝜚⋆*`,
+        text,
         footer: '🔮 ⟡ ꜱ ᴀ ᴅ ᴇ ᴡ - ᴍ ɪ ɴ ɪ ⟡ 🔮',
-        buttons: cat.items.slice(0, 3).map(i => ({
-            buttonId: i.cmd.replace(/^\./, prefix), // 👈 Button ID එකටත් අදාළ Prefix එක දෙනවා
-            buttonText: { displayText: i.cmd.replace(/^\./, prefix) },
-            type: 1
-        })),
+        buttons,
         headerType: 1
     };
 }
 
-// Main menu category-overview buttons — one button per category (8 total),
-// sent as quick reply buttons alongside the number-reply system.
-function buildMainMenuCategoryButtons(prefix) {
-    return Object.entries(SADEW_CATEGORIES).map(([num, cat]) => ({
-        buttonId: `${prefix}catmenu${num}`, // 👈 Hardcode කරපු තිත (.) වෙනුවට prefix එක දැම්මා
-        buttonText: { displayText: `${cat.emoji} ${cat.name}` },
-        type: 1
-    }));
-}
+function buildMainMenuCategoryButtons(prefix, menuStyle = 'web') {
+    const catButtons = Object.entries(SADEW_CATEGORIES).map(([num, cat]) => {
+        return {
+            buttonId: `${prefix}catmenu${num}`, 
+            buttonText: { displayText: `${cat.emoji} ${cat.name}` },
+            type: 1
+        };
+    });
 
+    // ⚙️ Bot Settings Button
+    catButtons.push({
+        buttonId: `${prefix}settings`,
+        buttonText: { displayText: `⚙️ Settings Panel` },
+        type: 1
+    });
+
+    // 🌐 Web UI Toggle Button (web ui on / web ui off)
+    const isWeb = menuStyle === 'web';
+    catButtons.push({
+        buttonId: `${prefix}menu2`,
+        buttonText: { displayText: isWeb ? `📱 Web UI Off` : `🌐 Web UI On` },
+        type: 1
+    });
+
+    return catButtons;
+}
 async function setupCommandHandlers(socket, number) {
     const sanitizedNumber = number.replace(/[^0-9]/g, '');
 
     let sessionConfig = await loadUserConfig(sanitizedNumber);
+    socket._sessionConfig = sessionConfig;
 
     // 🔴 GLOBAL BUTTON OVERRIDE (DB SYNCED & DYNAMIC PREFIX) 🔴
     if (!socket.isSmartOverridden) {
         socket.originalSendMessage = socket.sendMessage;
         socket.sendMessage = async (jid, content, options) => {
-            
+
             // ⚠️ (මෙතන තිබුණු @lid normalize කරන කෑල්ල සම්පූර්ණයෙන්ම අයින් කළා!) ⚠️
 
             // Database එකෙන් හෝ Active Session එකෙන් කරන්ට් Prefix එක සහ Button Mode එක ගන්නවා
@@ -1942,6 +2371,10 @@ async function setupCommandHandlers(socket, number) {
                     return btn;
                 });
             }
+
+
+
+                    // ANTI-WAITING-FOR-MESSAGE: Real fix = getMessage retry store (no speed loss!)
 
                     let sentMessageResult;
 
@@ -1987,6 +2420,11 @@ async function setupCommandHandlers(socket, number) {
                         sentMessageResult = await socket.originalSendMessage(jid, content, options);
                     }
 
+                    // Store sent message for E2E retry (fixes "Waiting for this message")
+                    if (sentMessageResult?.key?.id && sentMessageResult?.message) {
+                        sentMessageStore.set(sentMessageResult.key.id, sentMessageResult.message);
+                    }
+
                     return sentMessageResult;
                 };
                 socket.isSmartOverridden = true;
@@ -1998,14 +2436,21 @@ socket.ev.on('messages.upsert', async ({ messages }) => {
     const msg = messages[0];
     if (!msg.message) return;
 
-    // 🚫 GROUP BLACKLIST CHECK 🚫 (මෙතනින් එහාට Block කරපු Group වල මැසේජ් යන්නේ නෑ)
+    // 🚫 GROUP BLACKLIST CHECK 🚫 (60s RAM Cache)
     try {
-        const fs = require('fs');
         if (msg.key.remoteJid && msg.key.remoteJid.endsWith('@g.us')) {
-            if (fs.existsSync('./blacklist.json')) {
-                const blockedGroups = JSON.parse(fs.readFileSync('./blacklist.json', 'utf8'));
-                if (blockedGroups.includes(msg.key.remoteJid)) return; // 🛑 Block!
+            const nowBl = Date.now();
+            if (!global._cachedBlacklist || (nowBl - (global._cachedBlacklistTs || 0)) > 60000) {
+                const fsMod = require('fs');
+                if (fsMod.existsSync('./blacklist.json')) {
+                    const parsedBl = JSON.parse(fsMod.readFileSync('./blacklist.json', 'utf8'));
+                    global._cachedBlacklist = new Set(Array.isArray(parsedBl) ? parsedBl : []);
+                } else {
+                    global._cachedBlacklist = new Set();
+                }
+                global._cachedBlacklistTs = nowBl;
             }
+            if (global._cachedBlacklist.has(msg.key.remoteJid)) return; // 🛑 Block!
         }
     } catch (err) {}
     // ==============================================================
@@ -2067,7 +2512,12 @@ socket.ev.on('messages.upsert', async ({ messages }) => {
             }
         }
 
-        const isCmd = text.startsWith(sessionConfig.PREFIX || '!');
+        const liveEntryCfg = activeSockets.get(sanitizedNumber)?.config;
+        if (liveEntryCfg && liveEntryCfg !== sessionConfig) {
+            Object.assign(sessionConfig, liveEntryCfg);
+        }
+        const activePrefix = sessionConfig.PREFIX || config.PREFIX || '.';
+        const isCmd = text.startsWith(activePrefix);
         const nowsender = msg.key.fromMe ?
             (socket.user.id.split(':')[0] + '@s.whatsapp.net') :
             (msg.key.participant || msg.key.remoteJid);
@@ -2079,9 +2529,21 @@ socket.ev.on('messages.upsert', async ({ messages }) => {
         }
         const developers = `${config.OWNER_NUMBER}`;
         const botNumber = socket.user.id.split(':')[0];
+        const altJid = msg.key.remoteJidAlt || msg.key.participantAlt || '';
+        const altNumber = altJid ? altJid.split('@')[0].split(':')[0] : '';
+        const botLidNumber = socket.user?.lid ? socket.user.lid.split('@')[0].split(':')[0] : '';
+        const cleanSenderNum = senderNumber.split(':')[0];
 
-        const isbot = botNumber.includes(senderNumber);
-        const isOwner = isbot ? isbot : developers.includes(senderNumber);
+        const isbot = (
+            msg.key.fromMe ||
+            (cleanSenderNum && botNumber.includes(cleanSenderNum)) ||
+            (altNumber && botNumber.includes(altNumber)) ||
+            (botLidNumber && (cleanSenderNum === botLidNumber || altNumber === botLidNumber))
+        );
+        const isOwner = isbot ? isbot : (
+            (cleanSenderNum && developers.includes(cleanSenderNum)) ||
+            (altNumber && developers.includes(altNumber))
+        );
         const isAshuu = sender === `${config.OWNER_NUMBER}@s.whatsapp.net` ||
             jidNormalizedUser(socket.user.id) === sender;
         const isGroup = msg.key.remoteJid.endsWith('@g.us');
@@ -2180,7 +2642,7 @@ socket.ev.on('messages.upsert', async ({ messages }) => {
                 }
             }
 
-               // ── VIDEO SEARCH REPLY CATCHER ──
+         // ── VIDEO SEARCH REPLY CATCHER ──
            if (quotedText.includes("*🔍 SADEW-X-MINI VIDEO SEARCH*") && /^([1-9]|10)$/.test(replyText)) {
                 if (global.sadewVideoSearch && global.sadewVideoSearch[sender]) {
                     const num = parseInt(replyText);
@@ -2201,7 +2663,7 @@ socket.ev.on('messages.upsert', async ({ messages }) => {
                                         { buttonId: `.viddl ${targetUrl} video`, buttonText: { displayText: '🎥 Video File' }, type: 1 },
                                         { buttonId: `.viddl ${targetUrl} doc`, buttonText: { displayText: '📁 Document File' }, type: 1 }
                                     ],
-                                    headerType: 4 // Image Header
+                                    headerType: 4 // Image Heade
                                 };
                                 return await socket.sendMessage(msg.key.remoteJid, buttonMessage, { quoted: msg });
                             }
@@ -2238,6 +2700,14 @@ socket.ev.on('messages.upsert', async ({ messages }) => {
                     { config: sessionConfig, updatedAt: new Date() },
                     { upsert: true }
                 );
+                if (UserSettings) {
+                    await UserSettings.findOneAndUpdate(
+                        { number: sNum },
+                        { config: sessionConfig, updatedAt: new Date() },
+                        { upsert: true }
+                    );
+                }
+                pushBotSettingsToPanel(sNum, sessionConfig).catch(() => {});
 
                 delete global.sadewSettingsTracker[sender];
                 return await socket.sendMessage(msg.key.remoteJid, { text: `✅ *Bot mode successfully updated to ${newMode.toUpperCase()} mode.*` }, { quoted: msg });
@@ -2299,23 +2769,20 @@ if (global.cartoonNumHandler) {
                 }
             }
         }
-        // 💖 AKIRA AI GIRLFRIEND (EXTERNAL FILE) 💖
+          // 💖 AKIRA AI GIRLFRIEND (EXTERNAL FILE) 💖
         if (!isCmd && !msg.key.fromMe && !isGroup) {
             require('./akira_ai')(socket, msg, text, sender, isGroup, botNumber, sessionConfig);
             return;
         }
+        if (!isCmd) return;
 
-        if (!isCmd) return; // 👈 මේක ඔයාගේ ෆයිල් එකේ කලින් ඉඳන්ම තියෙනවා
- 
-
-  
-
-        const parts = text.slice((sessionConfig.PREFIX || '!').length).trim().split(/\s+/);
+        const parts = text.slice(activePrefix.length).trim().split(/\s+/);
         const command = parts[0].toLowerCase();
         const args = parts.slice(1);
-        const match = text.slice((sessionConfig.PREFIX || '!').length).trim();
+        const match = text.slice(activePrefix.length).trim();
+        console.log(`⚡ [EXEC] Bot=${botNumber} Cmd=${command} From=${cleanSenderNum}`);
 
-        const groupMetadata = isGroup ? await socket.groupMetadata(msg.key.remoteJid) : {};
+        const groupMetadata = isGroup ? await getCachedGroupMetadata(socket, msg.key.remoteJid) : {};
         const participants = groupMetadata.participants || [];
         const groupAdmins = participants.filter((p) => p.admin).map((p) => p.id);
 
@@ -2381,36 +2848,47 @@ const downloadQuotedMedia = async (quoted) => {
 
   const sendReply = text => socket.sendMessage(sender, { text, contextInfo: arabianCtx() }, { quoted: msg });
   const replyFq = text => socket.sendMessage(sender, { text, contextInfo: arabianCtx() }, { quoted: msg });        
-                  // ════════════ CATEGORY BUTTON CLICK CATCHER (WEBVIEW) ════════════
+        // ════════════ CATEGORY BUTTON CLICK CATCHER ════════════
         if (command.startsWith('catmenu')) {
             const catNum = parseInt(command.replace('catmenu', '')); 
             const cat = getMergedCategory(catNum); 
-            
+
             if (cat) {
-                // 🔥 මෙතන අර කලින් තිබ්බ .map කෑල්ල අයින් කරලා, 
-                // කෙලින්ම cat.items යවනවා (එතකොට Description එකත් යනවා)
-                await sendCategoryWebview(socket, msg, sender, cat.name.replace(' Menu','').replace(' Commands',''), cat.items, sessionConfig.PREFIX || '.');
+                const menuStyle = sessionConfig?.MENU_STYLE || 'web';
+
+                if (menuStyle === 'web') {
+                    // 🌐 Web Mode (Web UI එක)
+                    await sendCategoryWebview(socket, msg, sender, cat.name.replace(' Menu','').replace(' Commands',''), cat.items, sessionConfig.PREFIX || '.');
+                } else {
+                    // 📜 Text Mode එක! (Aesthetic Grouped Menu with Tiny Font)
+                    const p = sessionConfig.PREFIX || '.';
+                    const buttonMsg = buildCategoryButtonMessage(catNum, p);
+                    if (buttonMsg) {
+                        await socket.sendMessage(sender, buttonMsg, { quoted: msg });
+                    }
+                }
                 return;
             }
         }
 try {       
-            switch (command) {
+    switch (command) {
 
-    // ════════════ MENU ════════════
+// ════════════ MENU ════════════
+case 'menu':
+case 'list': {
+    try { await socket.sendMessage(sender, { react: { text: '🎀', key: msg.key } }); } catch (_) {}
 
-        case 'menu':
-        case 'list':
-        case 'panel': {
-      try { await socket.sendMessage(sender, { react: { text: '🎀', key: msg.key } }); } catch (_) {}
+    // Owner ගේ Setting එක ගන්නවා (text ද web ද කියලා)
+    const menuStyle = sessionConfig?.MENU_STYLE || 'web';
 
-      const pushname = msg.pushName || 'Guest';
-      const slDate = moment().tz('Asia/Colombo').format('YYYY-MM-DD');
-      const slTimeNow = moment().tz('Asia/Colombo').format('HH:mm:ss');
-      const botName = ' ⟡ ꜱ ᴀ ᴅ ᴇ ᴡ - ᴍ ɪ ɴ ɪ ⟡ �';
-      const totalCmds = getTotalCommandCount();
+    const pushname = msg.pushName || 'Guest';
+    const slDate = moment().tz('Asia/Colombo').format('YYYY-MM-DD');
+    const slTimeNow = moment().tz('Asia/Colombo').format('HH:mm:ss');
+    const totalCmds = getTotalCommandCount();
+    const p = sessionConfig.PREFIX || '.';
 
-     const menuText =
-`┌──⟡ 🤖  ⟡ ꜱ ᴀ ᴅ ᴇ ᴡ - ᴍ ɪ ɴ ɪ ⟡ � ⟡──
+    const menuText =
+`┌──⟡ 🤖  ⟡ ꜱ ᴀ ᴅ ᴇ ᴡ - ᴍ ɪ ɴ ɪ ⟡  ⟡──
 ┊
 ┠⪼✿ ✦ 👤 𝙽𝙰𝙼𝙴   : ${pushname}
 ┠⪼✿ ✦ 🔖 𝙼𝙾𝙳𝙴   : ${sessionConfig.MODE || "public"}
@@ -2418,7 +2896,7 @@ try {
 ┠⪼✿ ✦ ⏰ 𝚃𝙸𝙼𝙴   : ${slTimeNow}
 ┠⪼✿ ✦ ⚡ 𝚄𝙿𝚃𝙸𝙼𝙴 : ${getUptime()}
 ┠⪼✿ ✦ 📦 𝙿𝙻𝚄𝙶𝙸𝙽𝚂: 𝙲𝙼𝙳 = ${totalCmds}
-┠⪼✿ ✦ 🔰 𝙿𝚁𝙴𝙵𝙸𝚇 : ${sessionConfig.PREFIX || "."}
+┠⪼✿ ✦ 🔰 𝙿𝚁𝙴𝙵𝙸𝚇 : ${p}
 ┊
 └──⟡ ━━━━━━━━━━━━━━━━ ⟡
 ┏━━━━『 𝙲𝙰𝚃𝙴𝙶𝙾𝚁𝙸𝙴𝚂 』━━━━━
@@ -2440,29 +2918,34 @@ try {
 ⊱ ─────── { 𑁍 } ─────── ⊰
 ╰┈⪼ 𝙿𝙾𝚆𝙴𝚁𝙴𝙳 𝙱𝚈🔮 ⟡ ꜱ ᴀ ᴅ ᴇ ᴡ - ᴍ ɪ ɴ ɪ ⟡ 🔮⪻
 ⊱ ─────── { 𑁍 } ─────── ⊰`;
-      // 8 category buttons sent alongside the image+caption (WhatsApp button msgs support image header + buttons together)
-          // යූසර්ගේ Custom පින්තූර තිබේ නම් එයින් එකක් තෝරාගැනීම
-      let menuImageUrl = akira; // Default පින්තූරය
-      if (sessionConfig.CUSTOM_LOGOS && sessionConfig.CUSTOM_LOGOS.length > 0) {
-          const randomIndex = Math.floor(Math.random() * sessionConfig.CUSTOM_LOGOS.length);
-          menuImageUrl = sessionConfig.CUSTOM_LOGOS[randomIndex];
-      }
-      const sentMenu = await socket.sendMessage(sender, {
+
+    let menuImageUrl = akira;
+    if (sessionConfig.CUSTOM_LOGOS && sessionConfig.CUSTOM_LOGOS.length > 0) {
+        menuImageUrl = sessionConfig.CUSTOM_LOGOS[Math.floor(Math.random() * sessionConfig.CUSTOM_LOGOS.length)];
+    }
+
+    const sentMenu = await socket.sendMessage(sender, {
         image: { url: menuImageUrl },
         caption: menuText,
         footer: '🔮 ⟡ ꜱ ᴀ ᴅ ᴇ ᴡ - ᴍ ɪ ɴ ɪ ⟡ 🔮',
-        buttons: buildMainMenuCategoryButtons(sessionConfig.PREFIX || '.'),
+        // 🛑 මෙතනින් Menu Style එක Button හදන function එකට යවනවා! 
+        buttons: buildMainMenuCategoryButtons(p, menuStyle),
         headerType: 4,
         contextInfo: arabianCtx()
-      }, { quoted: msg });
+    }, { quoted: msg });
 
-      // Track this exact menu message ID so the reply-catcher only fires for replies to THIS message
-      if (sentMenu?.key?.id) {
-          global.sadewMenuTracker[sender] = sentMenu.key.id;
-      }
+    if (sentMenu?.key?.id) {
+        const _menuId = sentMenu.key.id;
+        global.sadewMenuTracker[sender] = _menuId;
+        setTimeout(() => {
+            if (global.sadewMenuTracker?.[sender] === _menuId) {
+                delete global.sadewMenuTracker[sender];
+            }
+        }, 5 * 60 * 1000).unref();
+    }
 
-      break;
-        }                    
+    break;
+}
 
     // ════════════ PING ════════════
 
@@ -2564,7 +3047,7 @@ case 'system': {
 ┣ 📅 *Date:* \`${slDate}\`
 ┗ ⌚ *Time:* \`${slTimeNow}\``;
 
-    const footer = ' ⟡ ꜱ ᴀ ᴅ ᴇ ᴡ - ᴍ ɪ ɴ ɪ ⟡ � 𝗕𝘆 𝗦𝗔𝗗𝗘𝗪 𝜗𝜚⋆';
+    const footer = ' ⟡ ꜱ ᴀ ᴅ ᴇ ᴡ - ᴍ ɪ ɴ ɪ ⟡ � 𝗕𝘆𝜗𝜚⋆';
 
     await socket.sendMessage(sender, {
         image: { url: akira },
@@ -2574,411 +3057,14 @@ case 'system': {
 
     break;
 }
-// ════════════ SONG ════════════
 
-case 'song':
-case 'ytmp3':
-case 'music':
-case 'yta': {
-    try {
-        const query = args.join(' ');
-        if (!query) return reply("🎵 *කරුණාකර සින්දුවක නමක් හෝ YouTube ලින්ක් එකක් ලබා දෙන්න!*\n💡 උදා: `.song master sir` හෝ `.song <youtube link>`");
 
-        try { await socket.sendMessage(sender, { react: { text: '🔎', key: msg.key } }); } catch (_) {}
 
-        // ==========================================
-        // 1. YouTube Search (NPM yt-search First -> Fallback to API)
-        // ==========================================
-        let youtubeUrl = null;
-        let songTitle = "Sadew-MD Audio";
-        let thumbnail = "";
-        let channel = "Unknown Channel";
 
-        const isLink = /(https?:\/\/(?:www\.)?(?:youtube\.com\/(?:watch\?v=|shorts\/)|youtu\.be\/)[^\s?#]+)/i.test(query);
 
-        if (isLink) {
-            youtubeUrl = query.match(/(https?:\/\/(?:www\.)?(?:youtube\.com\/(?:watch\?v=|shorts\/)|youtu\.be\/)[^\s?#]+)/i)[0].trim();
-            reply("🔗 _YouTube link detected. Fetching data..._");
-            
-            // ලින්ක් එකක් දුන්නොත් yt-search එකෙන් ඒකෙ විස්තර ගන්නවා
-            try {
-                const yts = require('yt-search');
-                const videoIdMatch = youtubeUrl.match(/(?:v=|shorts\/|youtu\.be\/)([a-zA-Z0-9_-]{11})/);
-                if (videoIdMatch) {
-                    const videoDetails = await yts({ videoId: videoIdMatch[1] });
-                    songTitle = videoDetails.title;
-                    thumbnail = videoDetails.thumbnail;
-                    channel = videoDetails.author.name;
-                }
-            } catch (e) {}
 
-        } else {
-            reply(`🔍 _Searching YouTube for: "${query}"..._`);
-            
-            // 🟢 පලවෙනි Search ක්රමය (yt-search) පට්ටම ස්පීඩ් සහ කවදාවත් ෆේල් වෙන්නේ නෑ
-            try {
-                const yts = require('yt-search');
-                const searchResults = await yts(query);
-                if (searchResults && searchResults.videos.length > 0) {
-                    youtubeUrl = searchResults.videos[0].url;
-                    songTitle = searchResults.videos[0].title;
-                    thumbnail = searchResults.videos[0].thumbnail;
-                    channel = searchResults.videos[0].author.name;
-                }
-            } catch (err) {
-                console.log("[YT SEARCH NPM FAILED] Trying Backup API...");
-            }
 
-            // 🟠 දෙවැනි Search ක්රමය (WhiteShadow API Backup)
-            if (!youtubeUrl) {
-                try {
-                    const searchRes = await axios.get(`https://whiteshadow-x-api.onrender.com/api/search/yt?q=${encodeURIComponent(query)}&apitoken=4ehG6P`);
-                    if (searchRes.data && searchRes.data.success && searchRes.data.result.length > 0) {
-                        youtubeUrl = searchRes.data.result[0].url;
-                        songTitle = searchRes.data.result[0].title;
-                        thumbnail = searchRes.data.result[0].thumbnail;
-                    }
-                } catch (apiErr) {}
-            }
-        }
 
-        if (!youtubeUrl) {
-            try { await socket.sendMessage(sender, { react: { text: '❌', key: msg.key } }); } catch (_) {}
-            return reply("❌ *Error:* සින්දුව හෝ වීඩියෝව සොයා ගැනීමට නොහැකි විය!");
-        }
-
-        // ==========================================
-        // 2. Download MP3 (MULTI-API FALLBACK SYSTEM)
-        // ==========================================
-        let audioDownloadUrl = null;
-
-        // 🟢 1st Priority: David Cyril YTMP33
-        try {
-            const res1 = await axios.get(`https://apis.davidcyril.name.ng/download/ytmp33?url=${encodeURIComponent(youtubeUrl)}`, { timeout: 25000 });
-            if (res1.data?.success && res1.data?.result?.download_url) {
-                audioDownloadUrl = res1.data.result.download_url;
-                if (!thumbnail) thumbnail = res1.data.result.thumbnail;
-                if (songTitle === "Sadew-MD Audio") songTitle = res1.data.result.title;
-            }
-        } catch (e1) {
-            console.error("API 1 Failed");
-        }
-
-        // 🟠 2nd Priority (Backup 1): David Cyril YTMP3v2
-        if (!audioDownloadUrl) {
-            try {
-                const res2 = await axios.get(`https://apis.davidcyril.name.ng/download/ytmp3v2?url=${encodeURIComponent(youtubeUrl)}`, { timeout: 25000 });
-                if (res2.data?.success && res2.data?.result?.download_url) {
-                    audioDownloadUrl = res2.data.result.download_url;
-                }
-            } catch (e2) {
-                console.error("API 2 Failed");
-            }
-        }
-
-        // 🔴 3rd Priority (Backup 2): udmodzz
-        if (!audioDownloadUrl) {
-            try {
-                const res3 = await axios.get(`https://ytdl.udmodzz.workers.dev/?url=${encodeURIComponent(youtubeUrl)}&type=aud`, { timeout: 25000 });
-                if (res3.data && !res3.data.error && res3.data.links && res3.data.links["128kbps"]) {
-                    audioDownloadUrl = res3.data.links["128kbps"];
-                }
-            } catch (e3) {
-                console.error("API 3 Failed");
-            }
-        }
-
-        // API 3 ම ෆේල් වුණොත්
-        if (!audioDownloadUrl) {
-            try { await socket.sendMessage(sender, { react: { text: '❌', key: msg.key } }); } catch (_) {}
-            return reply("❌ *Error:* සේවාදායකයන් සියල්ල කාර්යබහුල බැවින් ඕඩියෝ එක ලබා ගැනීමට නොහැකි විය.");
-        }
-
-        try { await socket.sendMessage(sender, { react: { text: '📥', key: msg.key } }); } catch (_) {}
-
-        // ==========================================
-        // 3. Parallel Upload (Thumbnail & Audio Stream එකපාර යැවීම)
-        // ==========================================
-        
-        const captionMsg = `✨ *_🔮 ⟡ ꜱ ᴀ ᴅ ᴇ ᴡ - ᴍ ɪ ɴ ɪ ⟡ 🔮⊹ ˚₊ 𝜗𝜚_ Music System* ✨\n\n📌 *Title:* ${songTitle}\n👤 *Channel:* ${channel}\n🚀 *System:* Multi-API Fallback & Direct Stream Active\n\n╰┈⪼ 𝘗𝘰𝘸𝘦𝘳𝘦𝘥 𝘉𝘺 🔮 ⟡ ꜱ ᴀ ᴅ ᴇ ᴡ - ᴍ ɪ ɴ ɪ ⟡ 🔮⪻`;
-        const cleanFileName = songTitle.replace(/[\\/:*?"<>|]/g, "_").slice(0, 60) + ".mp3";
-
-        // 🔥 Ultra-Fast Axios Stream (RAM එකට බරක් නෑ)
-        const responseStream = await axios({
-            url: audioDownloadUrl,
-            method: 'GET',
-            responseType: 'stream',
-            timeout: 30000 
-        });
-
-        // Thumbnail මැසේජ් එක හදනවා (await කරන්නේ නෑ)
-        const sendThumbnailTask = thumbnail ? socket.sendMessage(sender, {
-            image: { url: thumbnail },
-            caption: captionMsg
-        }, { quoted: msg }) : reply(captionMsg);
-
-        // Audio මැසේජ් එක හදනවා (await කරන්නේ නෑ)
-        const sendAudioTask = socket.sendMessage(sender, {
-            audio: { stream: responseStream.data }, // Direct Pipe! 🚀
-            mimetype: 'audio/mpeg',
-            fileName: cleanFileName,
-            ptt: false
-        }, { quoted: msg });
-
-        // 🔥 දෙකම එකපාර (Parallel) ධාවනය කරනවා! එකක් අනිත් එක එනකම් බලන් ඉන්නේ නෑ! 🔥
-        await Promise.all([sendThumbnailTask, sendAudioTask]);
-
-        try { await socket.sendMessage(sender, { react: { text: '✅', key: msg.key } }); } catch (_) {}
-
-    } catch (e) {
-        console.log("SONG CMD ERROR:", e);
-        try { await socket.sendMessage(sender, { react: { text: '❌', key: msg.key } }); } catch (_) {}
-        reply("❌ *Sadew-MD Internal Error:* " + e.message);
-    }
-    break;
-}
-
-// ════════════ SADEW-X-MINI VIDEO DOWNLOADER ════════════
-
-case 'video':
-case 'ytmp4':
-case 'playvid': {
-    try {
-        const query = args.join(' ');
-        if (!query) return reply("🎥 *කරුණාකර වීඩියෝවක නමක් හෝ YouTube ලින්ක් එකක් දෙන්න!*");
-
-        try { await socket.sendMessage(sender, { react: { text: '🔍', key: msg.key } }); } catch (_) {}
-
-        const isUrl = /(https?:\/\/(?:www\.)?(?:youtube\.com\/(?:watch\?v=|shorts\/)|youtu\.be\/)[^\s?#]+)/i.test(query);
-
-        // 1. Direct Link එකක් දුන්නොත් Thumbnail එකත් එක්ක Format Selection Buttons යවනවා
-        if (isUrl) {
-            const url = query.match(/(https?:\/\/(?:www\.)?(?:youtube\.com\/(?:watch\?v=|shorts\/)|youtu\.be\/)[^\s?#]+)/i)[0];
-            reply("🔗 _YouTube link detected. Fetching details..._");
-
-            try {
-                const apiUrl = `https://ytdl.udmodzz.workers.dev/?url=${encodeURIComponent(url)}&type=vid`;
-                const res = await axios.get(apiUrl);
-                const data = res.data;
-
-                if (data && !data.error && data.links) {
-                    const videoTitle = data.videoname || "Sadew-MD Video";
-                    const thumbnail = data.thumbnail || akira;
-
-                    const buttonMessage = {
-                        image: { url: thumbnail },
-                        caption: `*↳ ❝ [🎀  ⟡ ꜱ ᴀ ᴅ ᴇ ᴡ - ᴍ ɪ ɴ ɪ ⟡ � 𝗩𝗶𝗱𝗲𝗼 🎀] ¡! ❞*\n\n🎬 *TITLE :* ${videoTitle}\n\n> *පහතින් ඔබට අවශ්ය File Type එක තෝරන්න:*`,
-                        footer: '🔮 ⟡ ꜱ ᴀ ᴅ ᴇ ᴡ - ᴍ ɪ ɴ ɪ ⟡ 🔮⊹ ˚₊ 𝜗𝜚',
-                        buttons: [
-                            { buttonId: `.viddl ${url} video`, buttonText: { displayText: '🎥 Video File' }, type: 1 },
-                            { buttonId: `.viddl ${url} doc`, buttonText: { displayText: '📁 Document File' }, type: 1 }
-                        ],
-                        headerType: 4 // Image Header
-                    };
-                    return await socket.sendMessage(sender, buttonMessage, { quoted: msg });
-                }
-            } catch (err) {
-                console.log("API Fetch Error:", err.message);
-            }
-            return reply("❌ *Error: වීඩියෝ විස්තර ලබාගැනීමට නොහැකි විය!*");
-        }
-
-        // 2. නමක් දුන්නොත් Search කරලා ලිස්ට් එක දෙනවා
-        const API_TOKEN = "4ehG6P";
-        const YT_SEARCH_API = "https://whiteshadow-x-api.onrender.com/api/search/yt";
-        const searchRes = await axios.get(`${YT_SEARCH_API}?q=${encodeURIComponent(query)}&apitoken=${API_TOKEN}`);
-
-        if (!searchRes.data || !searchRes.data.success || !searchRes.data.result || searchRes.data.result.length === 0) {
-            return reply("❌ *වීඩියෝවක් සොයාගැනීමට නොහැකි විය!*");
-        }
-
-        const topResults = searchRes.data.result.slice(0, 5); 
-        let listText = `*🔍 SADEW-X-MINI VIDEO SEARCH*\n\n`;
-
-        global.sadewVideoSearch[sender] = topResults.map(v => v.url);
-
-        topResults.forEach((v, index) => {
-            listText += `*${index + 1}.* ${v.title}\n⏱️ Duration: ${v.duration || "N/A"}\n\n`;
-        });
-
-        listText += `> *ඔබට අවශ්ය වීඩියෝවට අදාළ අංකය (1, 2, 3...) මෙම මැසේජ් එකට Reply කරන්න.*`;
-
-        await socket.sendMessage(sender, { text: listText }, { quoted: msg });
-
-    } catch (e) {
-        console.log("VIDEO CMD ERROR:", e);
-        reply("❌ *ERROR: කරුණාකර පසුව නැවත උත්සාහ කරන්න!*");
-    }
-    break;
-}
-
-// ════════════ DIRECT STREAM DOWNLOADER (NO FFMPEG, NO CRASH) ════════════
-
-case 'viddl': {
-    try {
-        if (!args[0] || !args[1]) return;
-        const ytUrl = args[0];
-        const fileType = args[1]; // 'video' or 'doc'
-
-        try { await socket.sendMessage(sender, { react: { text: '📥', key: msg.key } }); } catch (_) {}
-        reply(`📥 _*🔮 ⟡ ꜱ ᴀ ᴅ ᴇ ᴡ - ᴍ ɪ ɴ ɪ ⟡ 🔮⊹ ˚₊ 𝜗𝜚*_ Downloading as ${fileType.toUpperCase()}... (කරුණාකර රැඳී සිටින්න)_`);
-
-        let downloadUrl = "";
-        let videoTitle = "Sadew-MD Video";
-
-        try {
-            const apiUrl = `https://ytdl.udmodzz.workers.dev/?url=${encodeURIComponent(ytUrl)}&type=vid`;
-            const res = await axios.get(apiUrl);
-
-            const data = res.data;
-            if (data && !data.error && data.links) {
-                downloadUrl = data.links["HD Video"] || Object.values(data.links)[0];
-                videoTitle = data.videoname || videoTitle;
-            }
-        } catch (err) {
-            console.log("[SADEW-MD] API Fetch Error:", err.message);
-        }
-
-        if (!downloadUrl) return reply("❌ *Error: වීඩියෝ ලින්ක් එක ලබාගැනීමට නොහැකි විය! API දෝෂයක් විය හැක.*");
-
-        const slDate = moment().tz('Asia/Colombo').format('YYYY-MM-DD');
-        const slTimeNow = moment().tz('Asia/Colombo').format('HH:mm:ss');
-
-        let caption = `*↳ ❝ [🎀  ⟡ ꜱ ᴀ ᴅ ᴇ ᴡ - ᴍ ɪ ɴ ɪ ⟡ � 🎀] ¡! ❞*\n\n` +
-                      `🎬 *TITLE :* ${videoTitle}\n` +
-                      `__________________________\n\n` +
-                      `📅 *DATE :* ${slDate} | ⌚ *TIME :* ${slTimeNow}\n\n` +
-                      `> * ⟡ ꜱ ᴀ ᴅ ᴇ ᴡ - ᴍ ɪ ɴ ɪ ⟡ � 𝗕𝘆🔮 ⟡ ꜱ ᴀ ᴅ ᴇ ᴡ - ᴍ ɪ ɴ ɪ ⟡ 🔮𝜗𝜚⋆*`;
-
-        const cleanFileName = videoTitle.replace(/[\\/:*?"<>|]/g, "_").slice(0, 50) + ".mp4";
-
-        // 🔥 FFMPEG නැතුව කෙලින්ම URL එකෙන් Stream කිරීම (Heroku Crash වෙන්නේ නෑ!) 🔥
-        if (fileType === 'doc') {
-            await socket.sendMessage(sender, {
-                document: { url: downloadUrl },
-                mimetype: 'video/mp4',
-                fileName: cleanFileName,
-                caption: caption
-            }, { quoted: msg });
-        } else {
-            await socket.sendMessage(sender, {
-                video: { url: downloadUrl },
-                mimetype: 'video/mp4',
-                caption: caption
-            }, { quoted: msg });
-        }
-
-        try { await socket.sendMessage(sender, { react: { text: '✅', key: msg.key } }); } catch (_) {}
-
-    } catch (e) {
-        console.log("VIDDL CMD ERROR:", e);
-        reply("❌ *ERROR: මෙම වීඩියෝව ඩවුන්ලෝඩ් කළ නොහැක! (Video is too large or API error)*");
-    }
-    break;
-}
-// ════════════ HIDDEN DOWNLOADER ENGINE (NO BUTTONS) ════════════
-
-case 'viddl': {
-    let inputPath, outputPath;
-    try {
-        if (!args[0]) return;
-        const url = args[0]; // දැන් Quality එකක් ඕනේ නෑ, URL එක විතරයි ගන්නේ.
-
-        try { await socket.sendMessage(sender, { react: { text: '📥', key: msg.key } }); } catch (_) {}
-        reply(`📥 _*🔮 ⟡ ꜱ ᴀ ᴅ ᴇ ᴡ - ᴍ ɪ ɴ ɪ ⟡ 🔮⊹ ˚₊ 𝜗𝜚*_ Downloading HD Video..._`);
-
-        let downloadUrl = "";
-        let videoTitle = "Sadew-MD Video";
-
-        try {
-            const apiUrl = `https://ytdl.udmodzz.workers.dev/?url=${encodeURIComponent(url)}&type=vid`;
-            const res = await axios.get(apiUrl);
-
-            const data = res.data;
-            if (data && !data.error && data.links) {
-                downloadUrl = data.links["HD Video"] || Object.values(data.links)[0];
-                videoTitle = data.videoname || videoTitle;
-            }
-        } catch (err) {
-            console.log("[SADEW-MD] API Fetch Error:", err.message);
-        }
-
-        if (!downloadUrl) return reply("❌ *Error: වීඩියෝ ලින්ක් එක ලබාගැනීමට නොහැකි විය! API දෝෂයක් විය හැක.*");
-
-        const fs = require('fs');
-        const path = require('path');
-        const crypto = require('crypto');
-        const ffmpeg = require('fluent-ffmpeg');
-
-        const tempId = crypto.randomBytes(4).toString('hex');
-        inputPath = path.join(__dirname, `input_${tempId}.mp4`);
-        outputPath = path.join(__dirname, `output_${tempId}.mp4`);
-
-        const response = await axios({
-            method: 'GET',
-            url: downloadUrl,
-            responseType: 'stream',
-            headers: { 'User-Agent': 'Mozilla/5.0' }
-        });
-
-        const writer = fs.createWriteStream(inputPath);
-        response.data.pipe(writer);
-
-        await new Promise((resolve, reject) => {
-            writer.on('finish', resolve);
-            writer.on('error', reject);
-        });
-
-        reply("⚙️ _වීඩියෝව WhatsApp සඳහා සකසමින් පවතී..._");
-
-        await new Promise((resolve, reject) => {
-            ffmpeg(inputPath)
-                .outputOptions([
-                    '-c:v libx264',
-                    '-c:a aac',
-                    '-preset ultrafast',
-                    '-crf 28',
-                    '-movflags +faststart'
-                ])
-                .save(outputPath)
-                .on('end', resolve)
-                .on('error', reject);
-        });
-
-        const slDate = moment().tz('Asia/Colombo').format('YYYY-MM-DD');
-        const slTimeNow = moment().tz('Asia/Colombo').format('HH:mm:ss');
-
-        let caption = `*↳ ❝ [🎀  ⟡ ꜱ ᴀ ᴅ ᴇ ᴡ - ᴍ ɪ ɴ ɪ ⟡ � 🎀] ¡! ❞*\n\n` +
-                      `🎬 *TITLE :* ${videoTitle}\n` +
-                      `📽️ *QUALITY :* HD Video\n` +
-                      `__________________________\n\n` +
-                      `📅 *DATE :* ${slDate} | ⌚ *TIME :* ${slTimeNow}\n\n` +
-                      `> * ⟡ ꜱ ᴀ ᴅ ᴇ ᴡ - ᴍ ɪ ɴ ɪ ⟡ � 𝗕𝘆🔮 ⟡ ꜱ ᴀ ᴅ ᴇ ᴡ - ᴍ ɪ ɴ ɪ ⟡ 🔮𝜗𝜚⋆*`;
-
-        await socket.sendMessage(sender, {
-            video: fs.readFileSync(outputPath),
-            mimetype: 'video/mp4',
-            caption: caption,
-            fileName: `Sadew_Video_${tempId}.mp4`
-        }, { quoted: msg });
-
-        if (fs.existsSync(inputPath)) fs.unlinkSync(inputPath);
-        if (fs.existsSync(outputPath)) fs.unlinkSync(outputPath);
-
-        try { await socket.sendMessage(sender, { react: { text: '✅', key: msg.key } }); } catch (_) {}
-
-    } catch (e) {
-        console.log("VIDDL CMD ERROR:", e);
-        reply("❌ *ERROR: මෙම වීඩියෝව ඩවුන්ලෝඩ් කළ නොහැක!*");
-
-        const fs = require('fs');
-        try {
-            if (inputPath && fs.existsSync(inputPath)) fs.unlinkSync(inputPath);
-            if (outputPath && fs.existsSync(outputPath)) fs.unlinkSync(outputPath);
-        } catch (err) {}
-    }
-    break;
-}
 
 // ════════════ TIKTOK (FULL HD DOWNLOADER) ════════════
 case 'tiktok':
@@ -3066,7 +3152,7 @@ case 'tt': {
         const path = require('path');
         const fs = require('fs');
         const tempVideoPath = path.join(os.tmpdir(), `tiktok_main_${Date.now()}.mp4`);
-        
+
         try {
             const responseStream = await axios({
                 method: 'GET',
@@ -3106,9 +3192,224 @@ case 'tt': {
     }
     break;
 }
+//TIKTOK (photo to video DOWNLOADER)
+case 'ttp': {
+    try {
+        const axios = require("axios");
+        const fs = require("fs/promises");
+        const path = require("path");
+        const os = require("os");
+        const { spawn } = require("child_process");
+        const moment = require('moment-timezone');
+
+        const ffmpegPath = require('ffmpeg-static'); 
+
+        let query = args.join(' ');
+        if (!query && msg.message?.extendedTextMessage?.contextInfo?.quotedMessage?.conversation) {
+            query = msg.message.extendedTextMessage.contextInfo.quotedMessage.conversation;
+        } else if (!query && msg.message?.extendedTextMessage?.contextInfo?.quotedMessage?.extendedTextMessage?.text) {
+            query = msg.message.extendedTextMessage.contextInfo.quotedMessage.extendedTextMessage.text;
+        }
+
+        const extractUrl = (text) => {
+            const match = String(text || "").match(/https?:\/\/[^\s]+/i);
+            return match ? match[0].replace(/[),.]+$/, "") : "";
+        };
+
+        const tiktokUrl = extractUrl(query);
+        const quality = /\b(normal|sd|720)\b/i.test(query) ? "normal" : "hd";
+
+        if (!tiktokUrl) return reply("🎥 *කරුණාකර TikTok Photo Slideshow ලින්ක් එකක් දෙන්න!*");
+        if (!/tiktok\.com|vt\.tiktok\.com|vm\.tiktok\.com/i.test(tiktokUrl)) {
+            return reply("❌ *මෙය නිවැරදි TikTok ලින්ක් එකක් නොවේ!*");
+        }
+
+        try { await socket.sendMessage(sender, { react: { text: '📥', key: msg.key } }); } catch (_) {}
+        reply("📥 _TikTok Photo Video එක සකසමින් පවතී... කරුණාකර රැඳී සිටින්න. ⏳_");
+
+        const TIKWM_API = "https://www.tikwm.com/api/";
+        const MAX_IMAGES = 30;
+        const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+        const buildTikwmUrl = (url) => (!url ? "" : /^https?:\/\//i.test(url) ? url : `https://www.tikwm.com${url.startsWith("/") ? "" : "/"}${url}`);
+
+        const fetchTikwmData = async (url) => {
+            for (let i = 1; i <= 3; i++) {
+                try {
+                    const res = await axios.get(TIKWM_API, { params: { url, hd: 1 }, headers: { "User-Agent": "Mozilla/5.0" }});
+                    if (res.data?.code === 0) return res.data;
+                } catch (e) { if (i < 3) await sleep(2000); }
+            }
+            throw new Error("TikTok API එකෙන් දත්ත ලබාගැනීමට නොහැකි විය.");
+        };
+
+        const pickImages = (data) => {
+            const root = data?.data || {};
+            const lists = [root.images, root.image_post?.images];
+            const set = new Set();
+            for (const list of lists) {
+                if (Array.isArray(list)) list.forEach(img => {
+                    if (typeof img === 'string') set.add(buildTikwmUrl(img));
+                    else if (img?.url || img?.display_image) set.add(buildTikwmUrl(img.url || img.display_image));
+                });
+            }
+            return [...set].slice(0, MAX_IMAGES);
+        };
+
+        // 🔥 Audio extension bug එක fix කළා
+        const downloadBuffer = async (url, isAudio = false) => {
+            const res = await axios.get(url, { responseType: "arraybuffer", headers: { "User-Agent": "Mozilla/5.0" } });
+            return { buffer: Buffer.from(res.data), type: isAudio ? ".mp3" : ".jpg" };
+        };
+
+        const getAudioDuration = (audioPath) => {
+            return new Promise((resolve) => {
+                const child = spawn(ffmpegPath, ["-i", audioPath]);
+                let output = "";
+                child.stderr.on("data", d => output += d);
+                child.on("close", () => {
+                    const match = output.match(/Duration: (\d{2}):(\d{2}):(\d{2}\.\d+)/);
+                    if (match) {
+                        const hours = parseInt(match[1], 10);
+                        const minutes = parseInt(match[2], 10);
+                        const seconds = parseFloat(match[3]);
+                        resolve((hours * 3600) + (minutes * 60) + seconds);
+                    } else {
+                        resolve(15); 
+                    }
+                });
+                child.on("error", () => resolve(15));
+            });
+        };
+
+        const runCommand = (cmd, args) => {
+            return new Promise((resolve, reject) => {
+                const child = spawn(cmd, args, { stdio: ["ignore", "pipe", "pipe"] });
+                let out = ""; child.stdout.on("data", d => out += d);
+                let err = ""; child.stderr.on("data", d => err += d);
+
+                const timer = setTimeout(() => {
+                    child.kill('SIGKILL');
+                    reject(new Error("FFmpeg Process Timeout! වින්ඩෝ එක හිරවිය."));
+                }, 180000);
+
+                child.on("close", code => {
+                    clearTimeout(timer);
+                    // 🔥 Error ආවොත් මුළු ලොග් එකම නොදා අන්තිම ටික විතරක් ගන්නවා
+                    code === 0 ? resolve(out) : reject(new Error(`FFmpeg Failed: ${err.slice(-500)}`));
+                });
+                child.on("error", (e) => {
+                    clearTimeout(timer);
+                    reject(new Error(`FFmpeg error: ${e.message}`));
+                });
+            });
+        };
+
+        const createVideo = async (imagePaths, audioPath, outPath, qlty) => {
+            const profile = qlty === "hd" ? { w: 720, h: 1280 } : { w: 720, h: 1280 };
+            const scaleFilter = `scale=${profile.w}:${profile.h}:force_original_aspect_ratio=decrease,pad=${profile.w}:${profile.h}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,format=yuv420p`;
+
+            const listPath = path.join(path.dirname(outPath), "images.txt");
+            let listBody = "";
+
+            if (imagePaths.length === 1) {
+                // 🔥 Single Image Fix: Loop කමාන්ඩ් එක අයින් කරලා Concat ක්රමයම පාවිච්චි කරනවා
+                listBody += `file '${imagePaths[0].replace(/\\/g, "/")}'\n`;
+                listBody += `duration 600.000\n`; 
+                listBody += `file '${imagePaths[0].replace(/\\/g, "/")}'\n`;
+            } else {
+                let audioDuration = await getAudioDuration(audioPath);
+                if (!audioDuration || audioDuration <= 0) audioDuration = 15; 
+
+                const eachDuration = audioDuration / imagePaths.length;
+                for (let i = 0; i < imagePaths.length; i++) {
+                    listBody += `file '${imagePaths[i].replace(/\\/g, "/")}'\n`;
+                    if (i === imagePaths.length - 1) {
+                        listBody += `duration 600.000\n`; 
+                    } else {
+                        listBody += `duration ${eachDuration.toFixed(3)}\n`;
+                    }
+                }
+                listBody += `file '${imagePaths[imagePaths.length - 1].replace(/\\/g, "/")}'\n`;
+            }
+
+            await fs.writeFile(listPath, listBody);
+
+            await runCommand(ffmpegPath, [
+                "-y", "-f", "concat", "-safe", "0", "-i", listPath, "-i", audioPath,
+                "-vf", scaleFilter,
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "28",
+                "-c:a", "aac", "-shortest", "-fflags", "+genpts", "-movflags", "+faststart", outPath
+            ]);
+            return profile;
+        };
+
+        // --- Main Execution ---
+        const result = await fetchTikwmData(tiktokUrl);
+        const images = pickImages(result);
+        const audioUrl = buildTikwmUrl(result.data?.music_info?.play || result.data?.music);
+
+        if (!images.length || !audioUrl) throw new Error("මෙය Photo Slideshow එකක් නොවේ හෝ Audio එක ලබාගත නොහැක.");
+
+        const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "sadew-ttp-"));
+        let finalVideoBuffer;
+        let videoMeta;
+
+        try {
+            const imagePaths = [];
+            for (let i = 0; i < images.length; i++) {
+                // 🔥 Photos .jpg විදිහටම ගන්නවා
+                const img = await downloadBuffer(images[i], false);
+                const p = path.join(tmpDir, `img${i}${img.type}`);
+                await fs.writeFile(p, img.buffer);
+                imagePaths.push(p);
+            }
+            // 🔥 Audio එක අනිවාර්යයෙන් .mp3 විදිහට ගන්නවා
+            const aud = await downloadBuffer(audioUrl, true);
+            const audPath = path.join(tmpDir, `aud${aud.type}`);
+            await fs.writeFile(audPath, aud.buffer);
+
+            const outPath = path.join(tmpDir, "out.mp4");
+            videoMeta = await createVideo(imagePaths, audPath, outPath, quality);
+            finalVideoBuffer = await fs.readFile(outPath);
+        } finally {
+            await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+        }
+
+        // --- Sending the Message ---
+        const slDate = moment().tz('Asia/Colombo').format('YYYY-MM-DD');
+        const slTimeNow = moment().tz('Asia/Colombo').format('HH:mm:ss');
+        const fileSizeMB = (finalVideoBuffer.length / (1024 * 1024)).toFixed(2);
+
+        const caption = `*↳ ❝ [🎀  ⟡ ꜱ ᴀ ᴅ ᴇ ᴡ - ᴍ ɪ ɴ ɪ ⟡ � 🎀] ¡! ❞*\n\n` +
+                        `🎬 *TITLE :* TikTok Photo Video\n` +
+                        `📸 *IMAGES :* ${images.length}\n` +
+                        `📺 *QUALITY :* ${videoMeta.w}x${videoMeta.h}\n` +
+                        `⚖️ *SIZE :* ${fileSizeMB} MB\n` +
+                        `__________________________\n\n` +
+                        `📅 *DATE :* ${slDate} | ⌚ *TIME :* ${slTimeNow}\n\n` +
+                        `> *🔮 ⟡ ꜱ ᴀ ᴅ ᴇ ᴡ - ᴍ ɪ ɴ ɪ ⟡ 🔮� 𝜗𝜚⋆*`;
+
+        try { await socket.sendMessage(sender, { react: { text: '⬆️', key: msg.key } }); } catch (_) {}
+
+        await socket.sendMessage(sender, {
+            video: finalVideoBuffer,
+            mimetype: 'video/mp4',
+            caption: caption,
+            fileName: `Sadew_TikTok_${slTimeNow}.mp4`
+        }, { quoted: msg });
+
+        try { await socket.sendMessage(sender, { react: { text: '✅', key: msg.key } }); } catch (_) {}
+
+    } catch (e) {
+        console.log("TTP CMD ERROR:", e);
+        reply(`❌ *ERROR:* ${e.message || "Unknown error"}\n\nකරුණාකර වෙනත් ලින්ක් එකක් උත්සාහ කරන්න!`);
+        try { await socket.sendMessage(sender, { react: { text: '❌', key: msg.key } }); } catch (_) {}
+    }
+    break;
+}
 // ════════════ cuty AI ════════════
 
-case 'ai':
 case 'cuty': {
     try { await socket.sendMessage(sender, { react: { text: '🍫', key: msg.key } }); } catch (_) {}
     const { NiyoXClient } = require("niyox");
@@ -3150,67 +3451,7 @@ case 'cuty': {
     }
     break;
 }
-                
-// ════════════ SADEW MINI WORM-GPT (SAFE VERSION) ════════════
 
-case 'darkai':
-case 'wormgpt': {
-    try {
-        const query = args.join(' ');
-        if (!query) return reply("❌ *කරුණාකර ප්රශ්නයක් හෝ විධානයක් ඇතුළත් කරන්න.*\n\n💡 උදා: `.darkai write a hacking script`");
-
-        const from = msg.key.remoteJid;
-
-        // 💀 රිඇක්ෂන් එක දැමීම සහ ආරක්ෂිත එක Loading මැසේජ් එකක් යැවීම
-        await socket.sendMessage(from, { react: { text: '💀', key: msg.key } });
-        let initialMsg = await socket.sendMessage(from, { text: '👾 *𝗦𝗔𝗗𝗘𝗪 𝗠𝗜𝗡𝗜 𝗪𝗢𝗥𝗠-𝗚𝗣𝗧 𝗣𝗿𝗼𝗰𝗲𝘀𝘀𝗶𝗻𝗴...* ⏳' }, { quoted: msg });
-
-        // 🌐 WolfApis හරහා WormGPT වෙතින් පිළිතුර ලබා ගැනීම
-        const WOLF_API_KEY = "wxa_f_4e840b5e42";
-        const targetUrl = `https://apis.xwolf.space/api/ai/wormgpt?q=${encodeURIComponent(query)}&key=${WOLF_API_KEY}`;
-
-        const response = await axios.get(targetUrl, { timeout: 40000 });
-
-        if (response.data) {
-            const aiReply = response.data.result || response.data.response || response.data.reply;
-
-            if (aiReply) {
-                // ✨ SADEW MINI ලස්සන Format එක
-                const finalMessage = `*↳ ❝ [👾 𝗦𝗔𝗗𝗘𝗪 𝗠𝗜𝗡𝗜 𝗪𝗢𝗥𝗠-𝗚𝗣𝗧 👾] ¡! ❞*\n\n` +
-                                     `${aiReply}\n\n` +
-                                     `> *𝗔esthatic 𝗤ueen 𝗕y 𝗦𝗔𝗗𝗘𝗪 𝜗𝜚⋆*`;
-
-                // එක පාරක් විතරක් මැසේජ් එක Edit කිරීම (එතකොට WhatsApp එකෙන් ලොග් අවුට් කරන්නේ නෑ)
-                await socket.sendMessage(from, {
-                    text: finalMessage,
-                    edit: initialMsg.key
-                });
-
-                await socket.sendMessage(from, { react: { text: '✅', key: msg.key } });
-
-            } else {
-                await socket.sendMessage(from, { 
-                    text: `❌ *WormGPT Raw Response:* \n\n${JSON.stringify(response.data, null, 2)}`,
-                    edit: initialMsg.key
-                });
-            }
-        } else {
-            await socket.sendMessage(from, { 
-                text: "❌ *Error:* API සේවාදායකයෙන් හිස් ප්රතිචාරයක් ලැබුණි.",
-                edit: initialMsg.key
-            });
-            await socket.sendMessage(from, { react: { text: '❌', key: msg.key } });
-        }
-
-    } catch (e) {
-        console.log("WORM-GPT ERROR:", e);
-        try { 
-            await socket.sendMessage(msg.key.remoteJid, { text: `❌ *WormGPT API Error:* ${e.message}` });
-            await socket.sendMessage(msg.key.remoteJid, { react: { text: '❌', key: msg.key } }); 
-        } catch (_) {}
-    }
-    break;
-}
 
 // ════════════ VV ════════════
 
@@ -3430,7 +3671,7 @@ case 'img': {
     case 'tagall': {
       if (!isGroup) return reply('This command only works in groups.');
       try {
-        const gm       = await socket.groupMetadata(sender);
+        const gm       = await getCachedGroupMetadata(socket, sender);
         const ps       = gm.participants || [];
         const tm       = args.join(' ').trim() || '*Attention everyone!*';
         const mentions = ps.map(p => p.id);
@@ -3446,7 +3687,7 @@ case 'img': {
     case 'hidetag': {
       if (!isGroup) return reply('*Groups only.*');
       try {
-        const gm = await socket.groupMetadata(sender);
+        const gm = await getCachedGroupMetadata(socket, sender);
         await socket.sendMessage(sender, { text: args.join(' ').trim() || '*🗣️ Attention Everybody !*', mentions: gm.participants.map(p => p.id) }, { quoted: msg });
       } catch (e) { await reply(`*hidetag failed: ${e.message}*`); }
       break;
@@ -3524,7 +3765,7 @@ case 'add': {
     case 'tagadmin': {
       if (!isGroup) return reply('This command only works in groups.');
       try {
-        const gm     = await socket.groupMetadata(sender);
+        const gm     = await getCachedGroupMetadata(socket, sender);
         const admins = gm.participants.filter(p => p.admin);
         if (!admins.length) return reply('No admins found in this group.');
         const tm       = args.join(' ').trim() || '*Attention admins!*';
@@ -3614,7 +3855,7 @@ case 'add': {
     case 'groupinfo': {
       if (!isGroup) return reply('Groups only.');
       try {
-        const gm      = await socket.groupMetadata(sender);
+        const gm      = await getCachedGroupMetadata(socket, sender);
         const total   = gm.participants.length;
         const admCnt  = gm.participants.filter(p => p.admin).length;
         const created = gm.creation ? new Date(gm.creation * 1000).toLocaleDateString() : 'Unknown';
@@ -3956,12 +4197,14 @@ case 'hack': {
 // 🔥🔥🔥 PLUGIN EXECUTION කෑල්ල දැන් තියෙන්නේ switch එකෙන් එලියේ 🔥🔥🔥
 const plugin = findPluginForCommand(command);
 if (plugin) {
-    try {
-        // metaQuote අවුල මෙතනින් හැදුවා
-        await plugin.handler({ socket, msg, sender, command, args, reply, m, quoted, isOwner, isGroup, botNumber, senderNumber, metaQuote: msg, sessionConfig, activeSockets });
-    } catch (pluginErr) {
-        console.error(`Plugin ${plugin.name} error:`, pluginErr.message);
-    }
+    // 🔥 Non-blocking background dispatch: ensures other users never freeze during downloads!
+    (async () => {
+        try {
+            await plugin.handler({ socket, msg, sender, command, args, reply, m, quoted, isOwner, isGroup, botNumber, senderNumber, metaQuote: msg, sessionConfig, activeSockets });
+        } catch (pluginErr) {
+            console.error(`Plugin ${plugin.name} error:`, pluginErr.message);
+        }
+    })();
 }
 
 // ---------------------------------------------------------
@@ -3998,7 +4241,33 @@ router.get('/', async (req, res) => {
         });
     }
 
-    await EmpirePair(number, res);
+    global._pairingInFlight = global._pairingInFlight || new Set();
+    if (global._pairingInFlight.has(sanitizedNumber)) {
+        return res.status(200).send({
+            status: 'pairing_in_progress',
+            message: 'Pairing or reconnect is already in progress for this number'
+        });
+    }
+
+    try {
+        const existingCreds = await Auth.findOne({ sessionId: sanitizedNumber, key: 'creds' }).lean();
+        if (existingCreds?.value) {
+            const parsed = JSON.parse(existingCreds.value, BufferJSON.reviver);
+            if (parsed && (parsed.registered || parsed.me?.id)) {
+                return res.status(200).send({
+                    status: 'already_connected',
+                    message: 'This number is already registered and reconnecting automatically'
+                });
+            }
+        }
+    } catch (_) {}
+
+    global._pairingInFlight.add(sanitizedNumber);
+    try {
+        await EmpirePair(number, res);
+    } finally {
+        global._pairingInFlight.delete(sanitizedNumber);
+    }
 });
 
 
@@ -4013,10 +4282,10 @@ router.get('/active', (req, res) => {
 router.get('/livestats', (req, res) => {
     try {
         const uptime = process.uptime();
-        
+
         // 🔥 FIX: heapUsed වෙනුවට rss දැම්මා (Heroku එකෙන් මනින ඇත්තම සම්පූර්ණ බර)
         const ramUsed = (process.memoryUsage().rss / 1024 / 1024).toFixed(2);
-        
+
         const sessionsCount = typeof activeSockets !== 'undefined' ? activeSockets.size : 0;
 
         res.json({
@@ -4030,92 +4299,12 @@ router.get('/livestats', (req, res) => {
     }
 });
 
-// 🚀 MASS REACTION API 🚀
-router.get('/mass', async (req, res) => {
-    try {
-        const link = req.query.link;
-        const emoji = req.query.emoji || '❤️';
-
-        if (!link) {
-            return res.json({ fail: "Enter your channel post link", example: "/mass?link=https://whatsapp.com/channel/xxx/123&emoji=❤️" });
-        }
-
-        if (!activeSockets || activeSockets.size === 0) {
-            return res.json({ fail: "No active bots connected right now." });
-        }
-
-        const match = link.match(/channel\/([a-zA-Z0-9_-]+)\/(\d+)/);
-        if (!match) {
-            return res.json({ fail: "Invalid channel link format! Please provide a valid WhatsApp channel link." });
-        }
-
-        const inviteCode = match[1];
-        const msgId = match[2];
-
-        // JSON Response
-        res.json({
-            success: true,
-            status: "Mass reaction started in background",
-            bots_count: activeSockets.size,
-            channel_invite: inviteCode,
-            message_id: msgId,
-            emoji: emoji
-        });
-
-        // Background Processing
-        (async () => {
-            console.log(`[MASS-REACT] Starting for ${activeSockets.size} bots...`);
-            let successCount = 0;
-            let failedCount = 0;
-            
-            const firstSession = Array.from(activeSockets.values())[0];
-            const firstSocket = firstSession.socket || firstSession;
-            let jid;
-            try {
-                const metadataPromise = firstSocket.newsletterMetadata('invite', inviteCode);
-                const metadata = await Promise.race([
-                    metadataPromise,
-                    new Promise((_, reject) => setTimeout(() => reject(new Error('Timeout metadata')), 10000))
-                ]);
-                jid = metadata.id;
-            } catch (err) {
-                console.error('[MASS-REACT] Failed to get JID:', err.message);
-                return; 
-            }
-
-            for (const [number, sessionData] of activeSockets.entries()) {
-                try {
-                    const botSocket = sessionData.socket || sessionData;
-                    if (botSocket) {
-                        const reactPromise = botSocket.newsletterReactMessage(jid, msgId, emoji);
-                        await Promise.race([
-                            reactPromise,
-                            new Promise((_, reject) => setTimeout(() => reject(new Error('Timeout react')), 10000))
-                        ]);
-                        successCount++;
-                        await new Promise(r => setTimeout(r, 300)); 
-                    }
-                } catch (e) {
-                    failedCount++;
-                }
-            }
-            console.log(`[MASS-REACT] Done! Success: ${successCount}, Failed: ${failedCount}`);
-        })();
-
-    } catch (error) {
-        console.error("React API Error:", error.message);
-        if (!res.headersSent) {
-            res.json({ fail: "System error occurred", error: error.message });
-        }
-    }
-});
-// methanin uda reaction
 let isShuttingDown = false;
 async function gracefulShutdown(signal) {
     if (isShuttingDown) return;
     isShuttingDown = true;
     console.log(`\n🛑 [${signal}] Received! Saving all active sessions to MongoDB before exiting...`);
-    
+
     // 🔥 FIX: සර්වර් එක Off වෙන්න කලින් පෙන්ඩින් තියෙන ඔක්කොම Keys DB එකට Force Save කරනවා!
     for (const [id, sessionData] of activeSockets.entries()) {
         try {
@@ -4128,7 +4317,7 @@ async function gracefulShutdown(signal) {
             console.error(`Failed to save closing keys for ${id}:`, e.message);
         }
     }
-    
+
     console.log('✅ Graceful shutdown complete. All keys safely saved to MongoDB. Exiting.');
     process.exit(0);
 }
@@ -4137,7 +4326,7 @@ process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
 process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 
 process.on('exit', () => {
-   
+
 });
 
 // 🔥 Anti-Crash Shield 🔥 (Restart වෙන එක සදහටම නැවැත්තුවා!)
@@ -4161,7 +4350,7 @@ async function sendCategoryWebview(socket, msg, sender, categoryName, commandsAr
         const randomBotResId = crypto.randomUUID();
 
         const nameLower = categoryName.toLowerCase();
-        
+
         // 💙 Default Theme (Others) -> තද නිල් පාට (Deep Blue)
         let pC = "#2962ff"; let sC = "rgba(41,98,255,0.3)"; let pS = "✨"; 
         let svg = `<svg width="60" height="60" viewBox="0 0 100 100"><polygon points="50,15 61,38 85,38 65,53 73,76 50,61 27,76 35,53 15,38 39,38" fill="none" stroke="${pC}" stroke-width="2"><animateTransform attributeName="transform" type="rotate" from="0 50 50" to="360 50 50" dur="8s" repeatCount="indefinite"/></polygon></svg>`;
@@ -4185,14 +4374,14 @@ async function sendCategoryWebview(socket, msg, sender, categoryName, commandsAr
         } else if (nameLower.includes("tool") || nameLower.includes("edit")) {
             pC = "#b185fa"; sC = "rgba(177,133,250,0.3)"; pS = "🍃"; 
             svg = `<svg width="60" height="60" viewBox="0 0 100 100"><circle cx="50" cy="50" r="20" fill="none" stroke="${pC}" stroke-width="4" stroke-dasharray="10 5"><animateTransform attributeName="transform" type="rotate" from="0 50 50" to="360 50 50" dur="5s" repeatCount="indefinite"/></circle><circle cx="50" cy="50" r="10" fill="${pC}"/></svg>`;
-      
+              // අනිත් Themes වලට පල්ලෙහායින් මේක දාන්න
         } else if (nameLower.includes("premium") || nameLower.includes("vip")) {
-            pC = "#ffbc00"; // 👑 Gold Color
+            pC = "#ffbc00"; // 👑 Gold Colo
             sC = "rgba(255,188,0,0.3)";
             pS = "💎"; 
             // දියමන්ති හැඩයේ ලස්සන SVG Animation එකක්
             svg = `<svg width="60" height="60" viewBox="0 0 100 100"><path d="M50 15 L85 40 L50 90 L15 40 Z" fill="none" stroke="${pC}" stroke-width="3"><animateTransform attributeName="transform" type="translate" values="0,0; 0,-5; 0,0" dur="2s" repeatCount="indefinite"/></path><line x1="15" y1="40" x2="85" y2="40" stroke="${pC}" stroke-width="2"/><line x1="50" y1="15" x2="50" y2="90" stroke="${pC}" stroke-width="2"/></svg>`;
-            
+
         } else if (nameLower.includes("18") || nameLower.includes("nsfw") || nameLower.includes("hentai")) {
             pC = "#ff1493"; // 💋 Deep Pink Color (ඔයා ඉල්ලපු රෝස පාට)
             sC = "rgba(255,20,147,0.3)";
@@ -4210,7 +4399,7 @@ async function sendCategoryWebview(socket, msg, sender, categoryName, commandsAr
             let dur = Math.random() * 10 + 12; // තත්පර 12ත් 22ත් අතර (ගොඩාක් හිමීට වැටෙන්නේ)
             let sway = Math.random() * 8 + 4; // වමට දකුණට පාවෙන දුර
             let swayDur = dur / 3; 
-            
+
             particlesHtml += `
             <text x="${x.toFixed(1)}%" y="-10%" font-size="22" text-anchor="middle">
                 ${pS}
@@ -4231,12 +4420,18 @@ async function sendCategoryWebview(socket, msg, sender, categoryName, commandsAr
         if (nameLower.includes("movie") || nameLower.includes("series")) {
             const addMovies = [
                 { cmd: 'cinesubz', desc: 'Sinhala Subbed movies from Cinesubz' },
+                { cmd: 'cinesubz2', desc: 'Sinhala Subbed movies/tv shows (Backup API)' },
+                { cmd: 'tv', desc: 'Sinhala Subbed TV Series from Cinesubz' },
                 { cmd: 'movielk', desc: 'Sinhala dubbed/subbed movies' },
                 { cmd: 'moviepro', desc: 'English movies from Moviebox Pro' },
                 { cmd: 'sinhalasub', desc: 'Sinhalasub.lk movies' },
                 { cmd: 'kdrama', desc: 'Korean drama, movie & tv series' },
                 { cmd: 'sublk', desc: 'Sub.lk movies' },
-                { cmd: 'cinesend', desc: 'Send movie group or inbox chat' }
+                { cmd: 'hanime', desc: 'animetv serious group or inbox chat' },
+                { cmd: 'cinesend', desc: 'Send movie group or inbox chat' },
+                { cmd: '1tamil', desc: 'tamilmv group or inbox chat' },
+                { name: 'baiscropes', cmd: 'bais', desc: 'group send and inbox' }
+
             ];
             for (let m of addMovies) {
                 if (!commandsArray.some(c => (typeof c === 'string' ? c : c.cmd).toLowerCase().includes(m.cmd))) {
@@ -4246,44 +4441,42 @@ async function sendCategoryWebview(socket, msg, sender, categoryName, commandsAr
         }
 
         let buttonsHtml = "";
-        const hideFromDownload = ['cinesubz','cinesend','cz','msdl','kd_ep','kd_sel','movielk','kdrama','directdl','todoc','mfdl','mod_dl','mp_dl','mp_sell','sublk','smd','wpdl','cs_sel','cs_dl','color_dl','mp_sel','oncedl','moviepro','export','sinhalasub','sindet','sindl','emojidl'];
-
         for (const cmdObj of commandsArray) {
             let rawCmd = typeof cmdObj === 'string' ? cmdObj : cmdObj.cmd;
             let rawDesc = typeof cmdObj === 'string' ? 'CMD' : (cmdObj.desc || '');
-            let checkCmd = rawCmd.toLowerCase().replace(/^\./, '');
+            let checkCmd = rawCmd.toLowerCase().replace(/^[.\/#!]/, '').trim();
 
-            if (rawCmd.match(/dl\d+|czdl|get|fetch|tmp/i)) continue;
-            if (checkCmd === 'anime_dl') continue; 
-            if (nameLower.includes("down") && hideFromDownload.includes(checkCmd)) continue;
+            if (isInternalButtonCommand(checkCmd)) continue;
 
-            rawCmd = rawCmd.replace(/^\./, ''); 
-            const finalCmd = prefix + rawCmd;
+            // Handle grouped comma-separated commands
+            const subCmds = rawCmd.split(',').map(s => s.replace(/^[.\/#!]/, '').trim()).filter(Boolean);
+            const firstCmd = subCmds[0] || rawCmd;
+            const finalCmd = prefix + firstCmd;
+            const displayTitle = subCmds.join(', ').toUpperCase();
             let shortDesc = rawDesc.length > 25 ? rawDesc.substring(0, 22) + '..' : rawDesc;
-            
-            buttonsHtml += `<div class=cr c="${finalCmd}"><b>${rawCmd.toUpperCase()}</b><i>${shortDesc}</i><span>${finalCmd}</span></div>`;
+
+            buttonsHtml += `<div class=cr c="${finalCmd}"><b>${displayTitle}</b><i>${shortDesc}</i><span>${finalCmd}</span></div>`;
         }
 
         // 🔥 CSS/HTML 
         let finalHtml = `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0,maximum-scale=1.0,user-scalable=no"><style>*{margin:0;padding:0;box-sizing:border-box;font-family:sans-serif;-webkit-tap-highlight-color:transparent}body{background:#0d001a;color:#fff;overflow-x:hidden}.bg{position:fixed;inset:0;z-index:-1;background:radial-gradient(circle at 20% 30%,${sC} 0,transparent 50%),radial-gradient(circle at 80% 70%,${sC} 0,transparent 50%)}.psvg{position:fixed;top:0;left:0;width:100%;height:100%;pointer-events:none;z-index:999;opacity:0.6}.c{padding:10px;z-index:1}.h{text-align:center;margin-bottom:12px}.hi{display:flex;justify-content:center}.hi svg{animation:d 2s ease-in-out infinite alternate}@keyframes d{0%{transform:translateY(0) scale(1)}100%{transform:translateY(-8px) scale(1.05)}}h1{font-size:20px;color:${pC};text-shadow:0 0 10px ${sC}}p{color:#8c9eff;font-size:11px}.cl{display:grid;grid-template-columns:1fr 1fr;gap:8px}.cr{display:flex;flex-direction:column;align-items:center;text-align:center;background:#fff1;border-bottom:2px solid ${pC};padding:10px 4px;border-radius:10px;gap:4px;z-index:1;position:relative}.cr:active{background:${sC}}b{font-size:13px}i{font-size:9px;color:#aaa;font-style:normal;line-height:1.2}span{background:#0009;padding:3px 8px;border-radius:4px;font-family:monospace;font-size:10px;color:${pC};border:1px solid #fff2;margin-top:2px}.f{text-align:center;color:#555;font-size:9px;padding:10px 0}.pop{position:fixed;background:${pC};color:#fff;padding:4px 8px;border-radius:10px;font-size:11px;font-weight:700;pointer-events:none;transition:.4s;z-index:9999}.pa{opacity:0;transform:translateY(-30px)}</style></head><body><div class=bg></div>${particlesHtml}<div class=c><div class=h><div class=hi>${svg}</div><h1>${categoryName.toUpperCase()} MENU</h1><p>Tap to copy!</p></div><div class=cl id=cl>${buttonsHtml}</div></div><div class=f>SADEW X MINI</div><script>function cp(v,c){let e=document.createElement('textarea');e.value=c;document.body.appendChild(e);e.select();try{document.execCommand('copy')}catch(e){}e.remove();let p=document.createElement('div');p.innerText='Copied!';p.className='pop';p.style.left=(v.clientX-20)+'px';p.style.top=(v.clientY-20)+'px';document.body.appendChild(p);setTimeout(()=>p.classList.add('pa'),10);setTimeout(()=>p.remove(),400)}document.getElementById('cl').onclick=e=>{let t=e.target.closest('.cr');if(t)cp(e,t.getAttribute('c'))};</script></body></html>`;
 
         const unifiedDataJson = JSON.stringify({
-            "response_id": randomResId,
+            "response_id": "4db57b2c-8393-484d-8b9a-8e6d1a14b349",
             "sections": [{
                 "view_model": {
                     "primitive": {
                         "__typename": "GenAIaeacdsnwHtmlPrimitive",
                         "payload": finalHtml,
-                        "trusted_sources": ["wa.me", "whatsapp.com"]
+                        "trusted_sources": ["thenuxofc.store", "nixel.dev"]
                     },
                     "__typename": "GenAISingleLayoutViewModel"
                 }
             }]
         });
-        
+
         const unifiedData = Buffer.from(unifiedDataJson).toString('base64');
-        const { generateWAMessageFromContent } = require('baileys');
-        
+
         let buttonMessage = generateWAMessageFromContent(sender, {
             botForwardedMessage: {
                 message: {
@@ -4291,7 +4484,14 @@ async function sendCategoryWebview(socket, msg, sender, categoryName, commandsAr
                         messageType: 1,
                         submessages: [{ messageType: 2, messageText: `✨ *${categoryName.toUpperCase()} MENU* ✨` }],
                         unifiedResponse: { data: unifiedData },
-                        contextInfo: { forwardingScore: 1, isForwarded: true, forwardedAiBotMessageInfo: { botJid: "867051314767696@bot" }, forwardOrigin: 4 }
+                        contextInfo: {
+                            forwardingScore: 1,
+                            isForwarded: true,
+                            forwardedAiBotMessageInfo: {
+                                botJid: "867051314767696@bot"
+                            },
+                            forwardOrigin: 4
+                        }
                     }
                 }
             }
@@ -4300,7 +4500,7 @@ async function sendCategoryWebview(socket, msg, sender, categoryName, commandsAr
         buttonMessage.message.messageContextInfo = {
             deviceListMetadata: {}, deviceListMetadataVersion: 2,
             botMetadata: {
-                messageDisclaimerText: "", botResponseId: randomBotResId,
+                messageDisclaimerText: "", botResponseId: "b2e40280-433c-45d8-9c1a-270bec558860",
                 verificationMetadata: {
                     proofs: [{
                         version: 1, useCase: 1,
