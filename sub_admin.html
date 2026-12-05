@@ -474,6 +474,25 @@
             .settings-panel { padding: 32px 22px; }
             .flash-toast { white-space: normal; text-align: center; max-width: 88vw; }
         }
+        .sch-tabs { display: flex; gap: 8px; margin-bottom: 14px; }
+        .sch-tab { flex: 1; padding: 10px 8px; border-radius: 10px; border: 1px solid rgba(255,255,255,0.12); background: rgba(255,255,255,0.04); color: #cbd5e1; font-size: 12px; font-weight: 600; cursor: pointer; text-align: center; transition: 0.2s; }
+        .sch-tab.active { background: rgba(168, 85, 247, 0.22); border-color: #a855f7; color: #fff; box-shadow: 0 0 12px rgba(168,85,247,0.25); }
+        .sch-textarea { width: 100%; min-height: 90px; padding: 12px 14px; border-radius: 12px; border: 1px solid rgba(255,255,255,0.12); background: rgba(15, 23, 42, 0.75); color: #fff; font-family: inherit; font-size: 13px; resize: vertical; outline: none; box-sizing: border-box; }
+        .sch-textarea:focus { border-color: #a855f7; }
+        .time-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+        .time-chip { display: inline-flex; align-items: center; gap: 6px; background: rgba(59,130,246,0.2); border: 1px solid rgba(59,130,246,0.45); color: #bfdbfe; padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; }
+        .time-chip button { background: none; border: none; color: #fca5a5; cursor: pointer; font-weight: 700; font-size: 13px; line-height: 1; }
+        .days-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+        .day-pill { display: inline-flex; align-items: center; gap: 4px; padding: 5px 8px; border-radius: 8px; background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.12); font-size: 11px; color: #e2e8f0; cursor: pointer; }
+        .day-pill input { accent-color: #a855f7; cursor: pointer; }
+        .sch-list { display: flex; flex-direction: column; gap: 10px; margin-top: 16px; }
+        .sch-item { background: rgba(15, 23, 42, 0.7); border: 1px solid rgba(255,255,255,0.1); border-radius: 12px; padding: 12px; text-align: left; }
+        .sch-item-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 6px; }
+        .sch-badge { font-size: 10px; font-weight: 700; padding: 3px 8px; border-radius: 999px; background: rgba(16,185,129,0.2); color: #6ee7b7; border: 1px solid rgba(16,185,129,0.4); }
+        .sch-badge.off { background: rgba(239,68,68,0.15); color: #fca5a5; border-color: rgba(239,68,68,0.35); }
+        .sch-actions { display: flex; gap: 6px; }
+        .sch-mini-btn { padding: 4px 8px; border-radius: 6px; border: 1px solid rgba(255,255,255,0.15); background: rgba(255,255,255,0.07); color: #fff; font-size: 11px; cursor: pointer; }
+        .sch-mini-btn.del { border-color: rgba(239,68,68,0.4); color: #fca5a5; }
     </style>
 </head>
 <body>
@@ -562,6 +581,83 @@
                     💾 &nbsp;Save Settings
                 </button>
 
+            </div>
+        </div>
+
+        <!-- 📅 Group Scheduled Messages Panel -->
+        <div class="settings-wrapper" style="margin-top: 24px; padding-top: 0;">
+            <div class="settings-panel">
+                <div class="settings-icon">📅</div>
+                <h2 class="settings-title">Group Scheduled Messages</h2>
+                <p style="font-size: 12px; color: #94a3b8; margin-bottom: 18px;">Send scheduled or daily automatic messages to your saved Group JID</p>
+
+                <!-- Message Type Tick -->
+                <div class="field-group">
+                    <label class="field-label">📌 Message Type</label>
+                    <div class="sch-tabs">
+                        <label class="sch-tab active" id="typeTextTab" onclick="setMsgType('text')">
+                            <input type="radio" name="schMsgType" value="text" checked style="display:none;"> 💬 Text Only
+                        </label>
+                        <label class="sch-tab" id="typePhotoTab" onclick="setMsgType('photo')">
+                            <input type="radio" name="schMsgType" value="photo" style="display:none;"> 🖼️ Text & Photo
+                        </label>
+                    </div>
+                </div>
+
+                <!-- Image URL (shown only for Text & Photo) -->
+                <div class="field-group" id="schImageGroup" style="display: none;">
+                    <label class="field-label" for="schImageUrl">🖼️ Image URL</label>
+                    <input type="url" id="schImageUrl" class="field-input" placeholder="https://example.com/poster.jpg">
+                </div>
+
+                <!-- Message Text -->
+                <div class="field-group">
+                    <label class="field-label" for="schText">📝 Message Text</label>
+                    <textarea id="schText" class="sch-textarea" placeholder="Type your group message here..."></textarea>
+                </div>
+
+                <!-- Schedule Mode -->
+                <div class="field-group">
+                    <label class="field-label">⏰ Schedule Mode</label>
+                    <div class="sch-tabs">
+                        <button type="button" class="sch-tab active" id="modeOnceTab" onclick="setScheduleMode('once')">📆 Date & Time</button>
+                        <button type="button" class="sch-tab" id="modeDailyTab" onclick="setScheduleMode('daily')">🔄 Daily Automatic</button>
+                    </div>
+                </div>
+
+                <!-- One-Time Date & Time -->
+                <div class="field-group" id="onceConfigBox">
+                    <label class="field-label" for="schDateTime">📅 Select Date & Time (Sri Lanka Time)</label>
+                    <input type="datetime-local" id="schDateTime" class="field-input">
+                </div>
+
+                <!-- Daily Automatic (Alarm Mode) -->
+                <div class="field-group" id="dailyConfigBox" style="display: none;">
+                    <label class="field-label">⏰ Add Daily Alarm Times (Up to 10+ times)</label>
+                    <div style="display: flex; gap: 8px; align-items: center;">
+                        <input type="time" id="schAlarmTimeInput" class="field-input" style="flex: 1; margin-bottom: 0;">
+                        <button type="button" class="sch-mini-btn" style="padding: 11px 14px; background: rgba(168,85,247,0.28); border-color: #a855f7; font-weight: 700;" onclick="addAlarmTime()">+ Add Time</button>
+                    </div>
+                    <div class="time-chips" id="alarmTimeChips"></div>
+
+                    <label class="field-label" style="margin-top: 12px;">🗓️ Repeat Days (7-Day Alarm)</label>
+                    <div class="days-row" id="alarmDaysRow">
+                        <label class="day-pill"><input type="checkbox" value="0" checked> Sun</label>
+                        <label class="day-pill"><input type="checkbox" value="1" checked> Mon</label>
+                        <label class="day-pill"><input type="checkbox" value="2" checked> Tue</label>
+                        <label class="day-pill"><input type="checkbox" value="3" checked> Wed</label>
+                        <label class="day-pill"><input type="checkbox" value="4" checked> Thu</label>
+                        <label class="day-pill"><input type="checkbox" value="5" checked> Fri</label>
+                        <label class="day-pill"><input type="checkbox" value="6" checked> Sat</label>
+                    </div>
+                </div>
+
+                <button type="button" class="btn-save" id="btnAddSchedule" onclick="createSchedule()" style="background: linear-gradient(135deg, #7c3aed, #db2777);">
+                    🚀 &nbsp;Schedule Message
+                </button>
+
+                <!-- Active Schedules List -->
+                <div class="sch-list" id="schListContainer"></div>
             </div>
         </div>
 
@@ -705,6 +801,170 @@
                 if (e.key === 'Enter') saveSettings();
             });
         });
+
+        /* ────────────────────────────────────────
+           📅 GROUP SCHEDULED MESSAGES LOGIC
+        ──────────────────────────────────────── */
+        let currentMsgType = 'text';
+        let currentScheduleMode = 'once';
+        let dailyAlarmTimes = [];
+
+        function setMsgType(type) {
+            currentMsgType = type;
+            document.getElementById('typeTextTab').classList.toggle('active', type === 'text');
+            document.getElementById('typePhotoTab').classList.toggle('active', type === 'photo');
+            document.getElementById('schImageGroup').style.display = type === 'photo' ? 'block' : 'none';
+        }
+
+        function setScheduleMode(mode) {
+            currentScheduleMode = mode;
+            document.getElementById('modeOnceTab').classList.toggle('active', mode === 'once');
+            document.getElementById('modeDailyTab').classList.toggle('active', mode === 'daily');
+            document.getElementById('onceConfigBox').style.display = mode === 'once' ? 'block' : 'none';
+            document.getElementById('dailyConfigBox').style.display = mode === 'daily' ? 'block' : 'none';
+        }
+
+        function addAlarmTime() {
+            const val = document.getElementById('schAlarmTimeInput').value;
+            if (!val) {
+                showFlash('error', 'Please pick a time first.');
+                return;
+            }
+            if (!dailyAlarmTimes.includes(val)) {
+                dailyAlarmTimes.push(val);
+                dailyAlarmTimes.sort();
+                renderAlarmChips();
+            }
+        }
+
+        function removeAlarmTime(t) {
+            dailyAlarmTimes = dailyAlarmTimes.filter(x => x !== t);
+            renderAlarmChips();
+        }
+
+        function renderAlarmChips() {
+            const box = document.getElementById('alarmTimeChips');
+            box.innerHTML = dailyAlarmTimes.map(t =>
+                `<span class="time-chip">⏰ ${t} <button type="button" onclick="removeAlarmTime('${t}')">×</button></span>`
+            ).join('');
+        }
+
+        async function loadSchedules() {
+            const adminId = document.getElementById('adminIdInput').value.trim();
+            const container = document.getElementById('schListContainer');
+            if (!adminId || !container) return;
+            try {
+                const res = await fetch(`/api/admin/schedules/${encodeURIComponent(adminId)}`);
+                const data = await res.json();
+                if (!data.success || !data.schedules?.length) {
+                    container.innerHTML = '<p style="font-size:12px;color:#64748b;text-align:center;">No scheduled messages yet.</p>';
+                    return;
+                }
+                const dayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+                container.innerHTML = data.schedules.map(s => {
+                    const statusLabel = s.schedule_mode === 'once'
+                        ? (s.sent ? 'SENT' : (s.enabled ? 'PENDING' : 'PAUSED'))
+                        : (s.enabled ? 'DAILY ON' : 'PAUSED');
+                    const isOff = !s.enabled || (s.schedule_mode === 'once' && s.sent);
+                    const timeInfo = s.schedule_mode === 'daily'
+                        ? `⏰ ${(s.daily_times || []).join(', ')} (${(s.days_of_week || []).map(d => dayNames[d]).join(', ')})`
+                        : `📆 ${s.scheduled_at ? new Date(s.scheduled_at).toLocaleString('en-LK', { timeZone: 'Asia/Colombo' }) : ''}`;
+                    return `
+                        <div class="sch-item">
+                            <div class="sch-item-top">
+                                <span class="sch-badge ${isOff ? 'off' : ''}">${s.msg_type === 'photo' ? '🖼️ PHOTO' : '💬 TEXT'} · ${statusLabel}</span>
+                                <div class="sch-actions">
+                                    <button type="button" class="sch-mini-btn" onclick="toggleSchedule('${s._id}')">${s.enabled ? 'Pause' : 'Enable'}</button>
+                                    <button type="button" class="sch-mini-btn del" onclick="deleteSchedule('${s._id}')">Delete</button>
+                                </div>
+                            </div>
+                            <div style="font-size:11px;color:#93c5fd;margin-bottom:4px;">${timeInfo}</div>
+                            <div style="font-size:12px;color:#e2e8f0;white-space:pre-wrap;word-break:break-word;">${(s.text || '').replace(/</g, '&lt;')}</div>
+                        </div>
+                    `;
+                }).join('');
+            } catch (err) {
+                console.warn('Could not load schedules:', err);
+            }
+        }
+
+        async function createSchedule() {
+            const adminId = document.getElementById('adminIdInput').value.trim();
+            const botNumber = document.getElementById('botNumberInput').value.trim();
+            const groupJid = document.getElementById('groupJidInput').value.trim();
+            const imageUrl = document.getElementById('schImageUrl').value.trim();
+            const text = document.getElementById('schText').value.trim();
+            const scheduledAt = document.getElementById('schDateTime').value;
+
+            if (!text) {
+                showFlash('error', 'Please enter message text.');
+                return;
+            }
+            if (currentMsgType === 'photo' && !imageUrl) {
+                showFlash('error', 'Please enter Image URL.');
+                return;
+            }
+            if (currentScheduleMode === 'once' && !scheduledAt) {
+                showFlash('error', 'Please pick a Date & Time.');
+                return;
+            }
+            if (currentScheduleMode === 'daily' && dailyAlarmTimes.length === 0) {
+                showFlash('error', 'Please add at least one daily time (+ Add Time).');
+                return;
+            }
+
+            const days = Array.from(document.querySelectorAll('#alarmDaysRow input:checked')).map(c => parseInt(c.value));
+            const btn = document.getElementById('btnAddSchedule');
+            btn.disabled = true;
+            btn.innerHTML = '⏳ &nbsp;Scheduling...';
+
+            try {
+                const res = await fetch('/api/admin/schedules', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        admin_id: adminId,
+                        bot_number: botNumber,
+                        group_jid: groupJid,
+                        msg_type: currentMsgType,
+                        image_url: imageUrl,
+                        text,
+                        schedule_mode: currentScheduleMode,
+                        scheduled_at: scheduledAt,
+                        daily_times: dailyAlarmTimes,
+                        days_of_week: days.length ? days : [0,1,2,3,4,5,6]
+                    })
+                });
+                const data = await res.json();
+                if (data.success) {
+                    showFlash('success', 'Scheduled message saved! ✦');
+                    document.getElementById('schText').value = '';
+                    document.getElementById('schImageUrl').value = '';
+                    dailyAlarmTimes = [];
+                    renderAlarmChips();
+                    loadSchedules();
+                } else {
+                    showFlash('error', data.message || 'Failed to schedule.');
+                }
+            } catch (e) {
+                showFlash('error', 'Network error!');
+            } finally {
+                btn.disabled = false;
+                btn.innerHTML = '🚀 &nbsp;Schedule Message';
+            }
+        }
+
+        async function toggleSchedule(id) {
+            await fetch(`/api/admin/schedules/${id}/toggle`, { method: 'POST' });
+            loadSchedules();
+        }
+
+        async function deleteSchedule(id) {
+            await fetch(`/api/admin/schedules/${id}`, { method: 'DELETE' });
+            loadSchedules();
+        }
+
+        loadSchedules();
     </script>
 </body>
 </html>

@@ -9,6 +9,8 @@ const path = require('path');
 const os = require('os');
 const { PassThrough } = require('stream');
 const Admin = require('../models/Admin'); // 🔥 Admin Database එක ඉම්පෝට් කළා
+const ScheduledMessage = require('../models/ScheduledMessage');
+const moment = require('moment-timezone');
 
 const router = express.Router();
 
@@ -591,7 +593,7 @@ async function scrapeSearchDirect(query) {
         const cz2Res = await axios.get(`${CZ2_API}/search?q=${encodeURIComponent(cleanQ || query)}`, { timeout: 8000, headers: HEADERS });
         const list = cz2Res.data?.data || cz2Res.data?.result || [];
         if (list.length > 0) {
-            return list.slice(0, 15).map(mv => ({
+            return list.slice(0, 30).map(mv => ({
                 title: cleanCineTitle(mv.title || mv.name || 'Movie'),
                 url: mv.url || mv.link,
                 img: mv.img || mv.image || '',
@@ -2042,7 +2044,7 @@ router.post('/api/search', async (req, res) => {
         const results = await scrapeSearchDirect(query);
         if (results.length > 0) {
             cacheVerifiedMovies(results);
-            return res.json({ success: true, results: results.slice(0, 10) });
+            return res.json({ success: true, results: results.slice(0, 30) });
         }
         res.json({ success: false });
 
@@ -3284,5 +3286,181 @@ router.post('/api/dinkamovies/links', async (req, res) => {
         res.json({ success: false });
     }
 });
+
+// ════════════════════════════════════════════════════════
+// 📅 6. GROUP SCHEDULED MESSAGES API & BACKGROUND WORKER
+// ════════════════════════════════════════════════════════
+router.get('/api/admin/schedules/:adminId', async (req, res) => {
+    try {
+        const schedules = await ScheduledMessage.find({ admin_id: req.params.adminId }).sort({ created_at: -1 }).lean();
+        res.json({ success: true, schedules });
+    } catch (err) {
+        res.status(500).json({ success: false, message: err.message });
+    }
+});
+
+router.post('/api/admin/schedules', async (req, res) => {
+    try {
+        const {
+            admin_id,
+            bot_number,
+            group_jid,
+            msg_type = 'text',
+            image_url = '',
+            text = '',
+            schedule_mode = 'once',
+            scheduled_at,
+            daily_times = [],
+            days_of_week = [0, 1, 2, 3, 4, 5, 6]
+        } = req.body;
+
+        if (!admin_id || !text.trim()) {
+            return res.status(400).json({ success: false, message: 'Message text is required.' });
+        }
+        if (msg_type === 'photo' && !image_url.trim()) {
+            return res.status(400).json({ success: false, message: 'Image URL is required for Text & Photo.' });
+        }
+
+        let targetBot = (bot_number || '').trim();
+        let targetGroup = (group_jid || '').trim();
+        if (!targetBot || !targetGroup) {
+            const adm = await Admin.findOne({ username: admin_id }).lean();
+            if (adm) {
+                if (!targetBot) targetBot = adm.bot_number;
+                if (!targetGroup) targetGroup = adm.group_jid;
+            }
+        }
+        if (!targetBot || !targetGroup) {
+            return res.status(400).json({ success: false, message: 'Bot Number and Group JID must be saved first.' });
+        }
+
+        let parsedDate = null;
+        if (schedule_mode === 'once') {
+            if (!scheduled_at) {
+                return res.status(400).json({ success: false, message: 'Date and Time are required.' });
+            }
+            // Treat datetime-local without timezone as Asia/Colombo (+05:30)
+            const mDate = moment.tz(scheduled_at, 'Asia/Colombo');
+            if (!mDate.isValid()) {
+                return res.status(400).json({ success: false, message: 'Invalid date/time format.' });
+            }
+            parsedDate = mDate.toDate();
+        } else {
+            if (!Array.isArray(daily_times) || daily_times.length === 0) {
+                return res.status(400).json({ success: false, message: 'Add at least one daily time.' });
+            }
+        }
+
+        const doc = await ScheduledMessage.create({
+            admin_id,
+            bot_number: targetBot.replace(/[^0-9]/g, ''),
+            group_jid: targetGroup,
+            msg_type: msg_type === 'photo' ? 'photo' : 'text',
+            image_url: image_url.trim(),
+            text: text.trim(),
+            schedule_mode: schedule_mode === 'daily' ? 'daily' : 'once',
+            scheduled_at: parsedDate,
+            daily_times: Array.isArray(daily_times) ? daily_times.map(t => String(t).trim()).filter(Boolean) : [],
+            days_of_week: Array.isArray(days_of_week) && days_of_week.length ? days_of_week.map(Number) : [0, 1, 2, 3, 4, 5, 6],
+            enabled: true,
+            sent: false
+        });
+
+        res.json({ success: true, schedule: doc });
+    } catch (err) {
+        res.status(500).json({ success: false, message: err.message });
+    }
+});
+
+router.post('/api/admin/schedules/:id/toggle', async (req, res) => {
+    try {
+        const doc = await ScheduledMessage.findById(req.params.id);
+        if (!doc) return res.status(404).json({ success: false, message: 'Not found' });
+        doc.enabled = !doc.enabled;
+        await doc.save();
+        res.json({ success: true, enabled: doc.enabled });
+    } catch (err) {
+        res.status(500).json({ success: false, message: err.message });
+    }
+});
+
+router.delete('/api/admin/schedules/:id', async (req, res) => {
+    try {
+        await ScheduledMessage.findByIdAndDelete(req.params.id);
+        res.json({ success: true });
+    } catch (err) {
+        res.status(500).json({ success: false, message: err.message });
+    }
+});
+
+let isSchedulerRunning = false;
+setInterval(async () => {
+    if (isSchedulerRunning) return;
+    isSchedulerRunning = true;
+    try {
+        const activeSchedules = await ScheduledMessage.find({ enabled: true });
+        if (!activeSchedules.length) return;
+
+        const nowColombo = moment().tz('Asia/Colombo');
+        const nowUtc = new Date();
+        const hhmm = nowColombo.format('HH:mm');
+        const dateKey = nowColombo.format('YYYY-MM-DD');
+        const dayOfWeek = nowColombo.day(); // 0=Sun .. 6=Sat
+        const slotKey = `${dateKey}_${hhmm}`;
+
+        for (const sch of activeSchedules) {
+            try {
+                let shouldSend = false;
+                if (sch.schedule_mode === 'once') {
+                    if (!sch.sent && sch.scheduled_at && nowUtc >= new Date(sch.scheduled_at)) {
+                        shouldSend = true;
+                    }
+                } else if (sch.schedule_mode === 'daily') {
+                    const days = Array.isArray(sch.days_of_week) ? sch.days_of_week : [0, 1, 2, 3, 4, 5, 6];
+                    const times = Array.isArray(sch.daily_times) ? sch.daily_times : [];
+                    const sentSlots = Array.isArray(sch.last_sent_slots) ? sch.last_sent_slots : [];
+                    if (days.includes(dayOfWeek) && times.includes(hhmm) && !sentSlots.includes(slotKey)) {
+                        shouldSend = true;
+                    }
+                }
+
+                if (!shouldSend) continue;
+
+                const sock = await getReadySocket(sch.bot_number, 10000);
+                if (!sock) continue;
+
+                if (sch.msg_type === 'photo' && sch.image_url) {
+                    let imgPayload = { image: { url: sch.image_url }, caption: sch.text };
+                    try {
+                        const imgRes = await axios.get(sch.image_url, { responseType: 'arraybuffer', timeout: 8000, headers: HEADERS });
+                        if (imgRes.data && imgRes.data.length > 300) {
+                            const buf = await ensureJpegBuffer(Buffer.from(imgRes.data));
+                            imgPayload = { image: buf, caption: sch.text, mimetype: 'image/jpeg' };
+                        }
+                    } catch (_) {}
+                    await sendMediaSafely(sock, sch.group_jid, imgPayload, 45000);
+                } else {
+                    await sendMediaSafely(sock, sch.group_jid, { text: sch.text }, 25000);
+                }
+
+                if (sch.schedule_mode === 'once') {
+                    sch.sent = true;
+                    sch.enabled = false;
+                } else {
+                    const updatedSlots = [...(sch.last_sent_slots || []), slotKey].slice(-30);
+                    sch.last_sent_slots = updatedSlots;
+                }
+                await sch.save();
+                console.log(`[SCHEDULER] ✅ Sent scheduled ${sch.schedule_mode} message (${sch._id}) to ${sch.group_jid}`);
+            } catch (schErr) {
+                console.warn(`[SCHEDULER] ⚠️ Failed schedule ${sch._id}:`, schErr.message);
+            }
+        }
+    } catch (err) {
+        console.warn('[SCHEDULER] Tick error:', err.message);
+    } finally {
+        isSchedulerRunning = false;
+    }
+}, 20000);
 
 module.exports = router;
