@@ -1211,7 +1211,7 @@ async function saveSession(number, creds) {
         const sanitizedNumber = number.replace(/[^0-9]/g, '');
 
         await Session.findOneAndUpdate({
-            number: sanitizedNumbe
+            number: sanitizedNumber
         }, {
             creds,
             updatedAt: new Date()
@@ -1231,7 +1231,7 @@ async function saveSession(number, creds) {
         }
         console.log(`Saved session for ${sanitizedNumber} to MongoDB, local storage, and numbers.json`);
     } catch (error) {
-        console.error(`Failed to save session for ${sanitizedNumber}:`, error);
+        console.error(`Failed to save session for ${number}:`, error);
     }
 }
 
@@ -1240,7 +1240,7 @@ async function restoreSession(number) {
     try {
         const sanitizedNumber = number.replace(/[^0-9]/g, '');
         const session = await Session.findOne({
-            number: sanitizedNumbe
+            number: sanitizedNumber
         });
         if (!session) {
 
@@ -1353,7 +1353,7 @@ async function updateUserConfig(number, newConfig) {
     try {
         const sanitizedNumber = number.replace(/[^0-9]/g, '');
         await Session.findOneAndUpdate({
-            number: sanitizedNumbe
+            number: sanitizedNumber
         }, {
             config: newConfig,
             updatedAt: new Date()
@@ -1364,7 +1364,7 @@ async function updateUserConfig(number, newConfig) {
         // Also persist in UserSettings so logout never loses settings
         if (UserSettings) {
             await UserSettings.findOneAndUpdate({
-                number: sanitizedNumbe
+                number: sanitizedNumber
             }, {
                 config: newConfig,
                 updatedAt: new Date()
