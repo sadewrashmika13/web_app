@@ -1585,7 +1585,7 @@ async function EmpirePair(number, res) {
             keepAliveIntervalMs: 25000, // 👈 428 & Disconnect වැළැක්වීමට 25000
             connectTimeoutMs: 120000, // ⚡ 16GB VPS — පරණ 60s එක ප්‍රමාණවත් නෑ
             defaultQueryTimeoutMs: 180000, // ⚡ Media Upload & Heavy I/O full-speed timeout
-            retryRequestDelayMs: 50, // ⚡ පරණ 250ms throttle එක අයින් කළා
+            retryRequestDelayMs: 250,
             maxMsgRetryCount: 5,
 
               // 🔥 මෙන්න අලුතින් එකතු කරපු RAM Optimize කෑලි ටික 🔥
@@ -1616,10 +1616,10 @@ async function EmpirePair(number, res) {
             },
             // 🔥 අවසානය 🔥
             getMessage: async (key) => {
-                if (!key || !key.id) return { conversation: '' };
+                if (!key || !key.id) return undefined;
                 const cached = sentMessageStore.get(key.id);
                 if (cached) return cached;
-                return { conversation: '' };
+                return undefined;
             }
         });
         // ================================================================
