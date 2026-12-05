@@ -2453,11 +2453,11 @@ router.post('/api/send-movie', async (req, res) => {
                     
                     sendMediaSafely(sock, exactBotJid, { text: adminInboxText }, 5000).catch(() => {});
 
-                    // Generate complete AI summary with 15s max race
+                    // Generate complete AI summary with 4s max race so thumbnail sends fast
                     let aiSummary = "";
                     try {
                         const sumPromise = getGeminiSummary(verifiedTitle);
-                        const timeoutPromise = new Promise(resolve => setTimeout(() => resolve(""), 15000));
+                        const timeoutPromise = new Promise(resolve => setTimeout(() => resolve(""), 4000));
                         aiSummary = await Promise.race([sumPromise, timeoutPromise]);
                     } catch(e) {}
 
@@ -2486,7 +2486,7 @@ router.post('/api/send-movie', async (req, res) => {
                             } else if (finalPoster.includes('cinesubz')) {
                                 pHeaders['Referer'] = 'https://cinesubz.net/';
                             }
-                            const imgRes = await axios.get(finalPoster, { responseType: 'arraybuffer', timeout: 10000, headers: pHeaders });
+                            const imgRes = await axios.get(finalPoster, { responseType: 'arraybuffer', timeout: 5000, headers: pHeaders });
                             if (imgRes.data && imgRes.data.length > 500) {
                                 const rawBuf = Buffer.from(imgRes.data);
                                 posterBuffer = await ensureJpegBuffer(rawBuf);
