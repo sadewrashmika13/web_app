@@ -724,8 +724,16 @@ async function resolveDirectVideo(ztUrl) {
 
     const m = linkHref.match(new RegExp('server(\\d+)/.*?([^/]+\\.(?:mp4|mkv))', 'i'));
     if (!m) {
+        if (linkHref.includes('pixeldrain.com/u/')) {
+            const pdUrl = linkHref.replace('pixeldrain.com/u/', 'pixeldrain.com/api/file/');
+            return { url: pdUrl, size: 0, server: 'pixeldrain', filename: path.basename(pdUrl.split('?')[0]) };
+        }
+        const gdId = extractGdriveFileId(linkHref);
+        if (gdId) {
+            return { url: `https://drive.usercontent.google.com/download?id=${gdId}&export=download&authuser=0`, size: 0, server: 'gdrive', filename: 'video.mp4' };
+        }
         if (linkHref.startsWith('http') && !linkHref.includes('google.com')) {
-            return { url: linkHref, size: 0, server: 'direct', filename: path.basename(linkHref) };
+            return { url: linkHref, size: 0, server: 'direct', filename: path.basename(linkHref.split('?')[0]) };
         }
         if (cz2Promise) {
             const cz2Res = await cz2Promise;
@@ -746,35 +754,41 @@ async function resolveDirectVideo(ztUrl) {
     else if (serverRaw === "21" || serverRaw === "22" || serverRaw === "23" || serverRaw === "2") primaryServer = "02";
     else if (serverRaw === "4") primaryServer = "45";
 
-    const serversToTry = [primaryServer, ...KNOWN_CZ_SERVERS.filter(s => s !== primaryServer)];
-
-    // Parallel checks against wodocloud CDN servers with Range GET to eliminate cold start drops
-    for (let i = 0; i < serversToTry.length; i += 3) {
-        const batch = serversToTry.slice(i, i + 3);
-        const checks = batch.map(async (s) => {
-            const urlsToTry = [
-                `https://cs${s}.wodocloud.xyz/${encodedFilename}?play=true`,
-                `https://cs${s}.wodocloud.xyz/${encodeURI(rawFilename)}?play=true`
-            ];
-            for (const candidateUrl of urlsToTry) {
-                try {
-                    const probe = await axios.get(candidateUrl, {
-                        headers: { ...HEADERS, 'Referer': 'https://cinesubz.net/', 'Range': 'bytes=0-100' },
-                        timeout: 8000
-                    });
-                    if (probe.status === 200 || probe.status === 206) {
-                        const ct = probe.headers['content-type'] || '';
-                        const cr = probe.headers['content-range'] || '';
-                        const cl = probe.headers['content-length'] || '0';
-                        if (ct.includes('video') || cr.includes('/') || parseInt(cl, 10) > 1000000) {
-                            return { url: candidateUrl, size: parseInt(cl, 10), server: s, filename: rawFilename };
-                        }
+    const probeServer = async (s) => {
+        const urlsToTry = [
+            `https://cs${s}.wodocloud.xyz/${encodedFilename}?play=true`,
+            `https://cs${s}.wodocloud.xyz/${encodeURI(rawFilename)}?play=true`
+        ];
+        for (const candidateUrl of urlsToTry) {
+            try {
+                const probe = await axios.get(candidateUrl, {
+                    headers: { ...HEADERS, 'Referer': 'https://cinesubz.net/', 'Range': 'bytes=0-100' },
+                    responseType: 'stream',
+                    timeout: 5000
+                });
+                const status = probe.status;
+                const ct = probe.headers['content-type'] || '';
+                const cr = probe.headers['content-range'] || '';
+                const cl = probe.headers['content-length'] || '0';
+                try { if (probe.data && typeof probe.data.destroy === 'function') probe.data.destroy(); } catch (_) {}
+                if (status === 200 || status === 206) {
+                    if (ct.includes('video') || ct.includes('octet-stream') || ct.includes('matroska') || cr.includes('/') || parseInt(cl, 10) > 1000000) {
+                        return { url: candidateUrl, size: parseInt(cl, 10), server: s, filename: rawFilename };
                     }
-                } catch (_) {}
-            }
-            return null;
-        });
-        const results = await Promise.all(checks);
+                }
+            } catch (_) {}
+        }
+        return null;
+    };
+
+    // Fast path: check primaryServer first, then remaining servers in parallel batches of 6
+    const primaryHit = await probeServer(primaryServer);
+    if (primaryHit) return primaryHit;
+
+    const otherServers = KNOWN_CZ_SERVERS.filter(s => s !== primaryServer);
+    for (let i = 0; i < otherServers.length; i += 6) {
+        const batch = otherServers.slice(i, i + 6);
+        const results = await Promise.all(batch.map(probeServer));
         const found = results.find(r => r !== null);
         if (found) return found;
     }
@@ -2510,8 +2524,8 @@ router.post('/api/send-movie', async (req, res) => {
                 for (let attempt = 1; attempt <= maxRetries && !streamUploaded; attempt++) {
                     try {
                         if (attempt > 1) {
-                            console.log(`[STREAM] ⏳ Connection drop or error. Waiting 10 seconds before auto-retry (${attempt}/${maxRetries})...`);
-                            await new Promise(r => setTimeout(r, 10000));
+                            console.log(`[STREAM] ⏳ Connection drop or error. Waiting 3 seconds before auto-retry (${attempt}/${maxRetries})...`);
+                            await new Promise(r => setTimeout(r, 3000));
                         }
 
                         console.log(`[STREAM] 🚀 Attempt ${attempt}/${maxRetries} starting for: ${verifiedTitle} (${cleanQuality})`);
@@ -2735,7 +2749,7 @@ router.post('/api/send-movie', async (req, res) => {
                             method: 'GET',
                             url: finalVidUrl,
                             responseType: 'stream',
-                            timeout: 0,
+                            timeout: 45000,
                             headers: streamHeaders,
                             maxRedirects: 10,
                             httpsAgent
@@ -2750,8 +2764,25 @@ router.post('/api/send-movie', async (req, res) => {
 
                         // Inspect first chunk to verify binary magic bytes (Matroska vs MP4)
                         const firstChunk = await new Promise((resolve, reject) => {
-                            streamRes.data.once('data', resolve);
-                            streamRes.data.once('error', reject);
+                            let settled = false;
+                            const timer = setTimeout(() => {
+                                if (!settled) {
+                                    settled = true;
+                                    try { streamRes.data.destroy(); } catch(_) {}
+                                    reject(new Error('Stream first-chunk timeout'));
+                                }
+                            }, 25000);
+                            const done = (fn, val) => {
+                                if (!settled) {
+                                    settled = true;
+                                    clearTimeout(timer);
+                                    fn(val);
+                                }
+                            };
+                            streamRes.data.once('data', (chunk) => done(resolve, chunk));
+                            streamRes.data.once('error', (err) => done(reject, err));
+                            streamRes.data.once('end', () => done(reject, new Error('Empty video stream')));
+                            streamRes.data.once('close', () => done(reject, new Error('Stream closed before data')));
                         });
 
                         let detectedExt = 'mp4';
