@@ -337,6 +337,7 @@ app.get('/sitemap.xml', (req, res) => {
 
 // 1. Movie Search Page 
 app.use(['/movies', '/movie'], async (req, res) => { 
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
     res.sendFile(path.join(__path, 'movie.html')); 
 });
 
@@ -372,6 +373,7 @@ app.use('/vinu-admin', async (req, res) => {
 app.use('/', async (req, res) => { 
     const host = (req.headers.host || req.hostname || '').toLowerCase();
     if (host.startsWith('mv.') || host.includes('movie')) {
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
         return res.sendFile(path.join(__path, 'movie.html'));
     }
     res.sendFile(path.join(__path, 'pair.html')); 
