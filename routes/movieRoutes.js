@@ -19,7 +19,8 @@ if (!fs.existsSync(tempDir)) {
     try { fs.mkdirSync(tempDir, { recursive: true }); } catch (_) {}
 }
 
-const httpsAgent = new https.Agent({ rejectUnauthorized: false });
+const httpsAgent = new https.Agent({ rejectUnauthorized: false, keepAlive: true, maxSockets: 100 });
+const resolvedUrlCache = new Map(); // url -> { url, extraHeaders, expiresAt }
 
 const CZ2_API = "https://cinesubz-api-cnw.vercel.app/api";
 const ANIME_BASE = "https://animeheaven.me";
@@ -447,6 +448,40 @@ async function callGeminiDirect(key, model, prompt) {
     throw new Error(`Empty response from ${model}`);
 }
 
+async function fetchFallbackOverview(cleanSearchTitle) {
+    try {
+        const searchName = cleanSearchTitle.replace(/\(\d{4}\)|\b\d{4}\b|TV Series|Season \d+/gi, '').trim();
+        let enPlot = '';
+        // Try OMDb (free trilogy key) or Wikipedia REST API in parallel
+        const [omdbRes, wikiRes] = await Promise.all([
+            axios.get(`https://www.omdbapi.com/?t=${encodeURIComponent(searchName)}&plot=short&apikey=trilogy`, { timeout: 3500 }).catch(() => null),
+            axios.get(`https://en.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(searchName.replace(/\s+/g, '_'))}`, {
+                headers: { 'User-Agent': 'SadewMovieBot/1.0' },
+                timeout: 3500
+            }).catch(() => null)
+        ]);
+        if (omdbRes?.data?.Plot && omdbRes.data.Plot !== 'N/A' && omdbRes.data.Plot.length > 20) {
+            enPlot = omdbRes.data.Plot;
+        } else if (wikiRes?.data?.extract && wikiRes.data.extract.length > 30) {
+            enPlot = wikiRes.data.extract.split('. ').slice(0, 2).join('. ') + '.';
+        }
+        if (!enPlot) return '';
+        try {
+            const trRes = await axios.get(
+                `https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=si&dt=t&q=${encodeURIComponent(enPlot.slice(0, 450))}`,
+                { timeout: 3500 }
+            );
+            if (Array.isArray(trRes.data?.[0])) {
+                const siText = trRes.data[0].map(seg => seg[0] || '').join('').trim();
+                if (siText.length > 15) return `🎬 ${siText} ✨`;
+            }
+        } catch (_) {}
+        return `🎬 ${enPlot.slice(0, 300)} ✨`;
+    } catch (_) {
+        return '';
+    }
+}
+
 async function getGeminiSummary(movieTitle) {
     if (!movieTitle) return "";
     const cleanSearchTitle = movieTitle.split('|')[0]
@@ -482,12 +517,13 @@ async function getGeminiSummary(movieTitle) {
         })
     );
 
-    // 2. Direct API keys across multiple models
+    // 2. Direct API keys across current active Gemini Flash models
     const effectiveKeys = GEMINI_KEYS.length > 0 ? GEMINI_KEYS : [];
     for (const k of effectiveKeys) {
-        candidatePromises.push(callGeminiDirect(k, 'gemini-3.6-flash', prompt).catch(() => null));
+        candidatePromises.push(callGeminiDirect(k, 'gemini-2.5-flash', prompt).catch(() => null));
+        candidatePromises.push(callGeminiDirect(k, 'gemini-2.5-flash-lite', prompt).catch(() => null));
         candidatePromises.push(callGeminiDirect(k, 'gemini-2.0-flash', prompt).catch(() => null));
-        candidatePromises.push(callGeminiDirect(k, 'gemini-1.5-flash', prompt).catch(() => null));
+        candidatePromises.push(callGeminiDirect(k, 'gemini-3.5-flash', prompt).catch(() => null));
     }
 
     try {
@@ -502,6 +538,13 @@ async function getGeminiSummary(movieTitle) {
             return fastest.text;
         }
     } catch (_) {}
+
+    // 3. Guaranteed Fallback: OMDb/Wikipedia + Sinhala translation if all Gemini keys/worker fail
+    const fb = await fetchFallbackOverview(cleanSearchTitle);
+    if (fb) {
+        geminiSummaryCache.set(cacheKey, fb);
+        return fb;
+    }
 
     return "";
 }
@@ -640,11 +683,15 @@ async function scrapeCineSubzDetails(pageUrl) {
     $('a[href*="/episodes/"]').each((i, el) => {
         const href = $(el).attr('href');
         if (href && !epLinks.some(e => e.href === href)) {
-            let epText = $(el).text().trim().replace(/\s+/g, ' ');
+            let epText = $(el).text().replace(/<[^>]*>?/gm, ' ').trim().replace(/\s+/g, ' ');
             let numMatch = href.match(/(\d+)x(\d+)/i) || epText.match(/(\d+)\s+([A-Za-z0-9\s]+)/);
             let epLabel = epText || `Episode ${i + 1}`;
             if (numMatch && numMatch[1] && numMatch[2]) {
-                epLabel = `S${numMatch[1].padStart(2, '0')} E${numMatch[2].padStart(2, '0')} - ${epText.split(/\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\b/)[0].trim()}`;
+                let cleanSub = epText
+                    .split(/\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\b/)[0]
+                    .replace(/^\d+\s+/, '')
+                    .trim();
+                epLabel = `S${numMatch[1].padStart(2, '0')} E${numMatch[2].padStart(2, '0')}${cleanSub ? ' - ' + cleanSub : ''}`;
             }
             epLinks.push({
                 title: epLabel.trim(),
@@ -756,17 +803,23 @@ async function resolveDirectVideo(ztUrl) {
     else if (serverRaw === "21" || serverRaw === "22" || serverRaw === "23" || serverRaw === "2") primaryServer = "02";
     else if (serverRaw === "4") primaryServer = "45";
 
+    const cachedRes = resolvedUrlCache.get(ztUrl);
+    if (cachedRes && cachedRes.expiresAt > Date.now()) {
+        return cachedRes.data;
+    }
+
     const probeServer = async (s) => {
         const urlsToTry = [
             `https://cs${s}.wodocloud.xyz/${encodedFilename}?play=true`,
             `https://cs${s}.wodocloud.xyz/${encodeURI(rawFilename)}?play=true`
         ];
-        for (const candidateUrl of urlsToTry) {
+        const urlChecks = urlsToTry.map(async (candidateUrl) => {
             try {
                 const probe = await axios.get(candidateUrl, {
                     headers: { ...HEADERS, 'Referer': 'https://cinesubz.net/', 'Range': 'bytes=0-100' },
                     responseType: 'stream',
-                    timeout: 5000
+                    timeout: 3200,
+                    httpsAgent
                 });
                 const status = probe.status;
                 const ct = probe.headers['content-type'] || '';
@@ -779,20 +832,28 @@ async function resolveDirectVideo(ztUrl) {
                     }
                 }
             } catch (_) {}
-        }
-        return null;
+            return null;
+        });
+        const hits = await Promise.all(urlChecks);
+        return hits.find(Boolean) || null;
     };
 
-    // Fast path: check primaryServer first, then remaining servers in parallel batches of 6
+    // Fast path: check primaryServer first, then remaining servers in parallel batches of 12
     const primaryHit = await probeServer(primaryServer);
-    if (primaryHit) return primaryHit;
+    if (primaryHit) {
+        resolvedUrlCache.set(ztUrl, { data: primaryHit, expiresAt: Date.now() + 30 * 60 * 1000 });
+        return primaryHit;
+    }
 
     const otherServers = KNOWN_CZ_SERVERS.filter(s => s !== primaryServer);
-    for (let i = 0; i < otherServers.length; i += 6) {
-        const batch = otherServers.slice(i, i + 6);
+    for (let i = 0; i < otherServers.length; i += 12) {
+        const batch = otherServers.slice(i, i + 12);
         const results = await Promise.all(batch.map(probeServer));
         const found = results.find(r => r !== null);
-        if (found) return found;
+        if (found) {
+            resolvedUrlCache.set(ztUrl, { data: found, expiresAt: Date.now() + 30 * 60 * 1000 });
+            return found;
+        }
     }
 
     // Secondary fallback: CZ2 dl-links API
@@ -2276,6 +2337,504 @@ router.post('/api/links', async (req, res) => {
     }
 });
 
+// ════════════════════════════════════════════════════════
+// ⚡ HIGH-SPEED STREAMING, PARALLEL PREP & >2GB SPLIT ENGINE
+// ════════════════════════════════════════════════════════
+async function fetchPosterAndThumb(finalPoster, source) {
+    if (!finalPoster) return { posterBuffer: null, thumbBuffer: null };
+    try {
+        const pHeaders = { ...HEADERS };
+        if (finalPoster.includes('tamilmv') || source === '1tamilmv') {
+            pHeaders['Referer'] = 'https://www.1tamilmv.rocks/';
+        } else if (finalPoster.includes('cinesubz')) {
+            pHeaders['Referer'] = 'https://cinesubz.net/';
+        }
+        const imgRes = await axios.get(finalPoster, { responseType: 'arraybuffer', timeout: 5000, headers: pHeaders });
+        if (imgRes.data && imgRes.data.length > 500) {
+            const rawBuf = Buffer.from(imgRes.data);
+            const posterBuffer = await ensureJpegBuffer(rawBuf);
+            const thumbBuffer = await createDocumentThumbnail(posterBuffer);
+            return { posterBuffer, thumbBuffer };
+        }
+    } catch (e) {
+        console.log("[SEND] Poster image buffer fetch note:", e.message);
+    }
+    return { posterBuffer: null, thumbBuffer: null };
+}
+
+async function resolveVideoSourceUrl({ url, source, cleanQuality }) {
+    const cacheKey = `${source || ''}:${url}:${cleanQuality || ''}`;
+    const cached = resolvedUrlCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+        return { finalVidUrl: cached.finalVidUrl, extraStreamHeaders: { ...(cached.extraStreamHeaders || {}) } };
+    }
+
+    let finalVidUrl = url;
+    let extraStreamHeaders = {};
+
+    if (finalVidUrl.startsWith('moviebox://')) {
+        try {
+            const parsedMb = new URL(finalVidUrl.replace('moviebox://', 'https://mbx/'));
+            const subjectId = parsedMb.hostname === 'mbx' ? parsedMb.pathname.replace(/^\//, '').split('/')[0] : parsedMb.hostname;
+            const qualityReq = parsedMb.searchParams.get('quality') || '720p';
+            const dlApi = `${MOVIEBOX_API_BASE}/api/download/${subjectId}?quality=${qualityReq}&api_key=${MOVIEBOX_KEY}`;
+            const mbRes = await axios.get(dlApi, {
+                headers: { 'X-API-Key': MOVIEBOX_KEY, 'User-Agent': 'Mozilla/5.0' },
+                timeout: 12000
+            });
+            const streamLink = mbRes.data?.data?.url || mbRes.data?.url || mbRes.data?.download_url;
+            if (streamLink && streamLink.startsWith('http')) {
+                finalVidUrl = streamLink;
+            } else {
+                const stApi = `${MOVIEBOX_API_BASE}/api/stream/${subjectId}?api_key=${MOVIEBOX_KEY}`;
+                const stRes = await axios.get(stApi, {
+                    headers: { 'X-API-Key': MOVIEBOX_KEY, 'User-Agent': 'Mozilla/5.0' },
+                    timeout: 12000
+                });
+                const altLink = stRes.data?.data?.url || stRes.data?.url || stRes.data?.stream_url;
+                if (altLink && altLink.startsWith('http')) finalVidUrl = altLink;
+            }
+        } catch (mbErr) {
+            console.error("[STREAM MOVIEBOX ERROR]:", mbErr.message);
+        }
+    }
+
+    // 1. CINESUBZ PURE NATIVE RESOLUTION
+    if (source === 'cinesubz' || finalVidUrl.includes('cinesubz.net') || finalVidUrl.includes('zt-links') || finalVidUrl.includes('wodocloud') || finalVidUrl.includes('supercloud') || finalVidUrl.includes('/server') || finalVidUrl.includes('/api-')) {
+        try {
+            if (finalVidUrl.includes('cinesubz.net/episodes/')) {
+                console.log(`[STREAM CZ] Scraping episode detail page: ${finalVidUrl}`);
+                try {
+                    const epDetails = await scrapeCineSubzDetails(finalVidUrl);
+                    if (epDetails.downloadQualities && epDetails.downloadQualities.length > 0) {
+                        const qClean = (cleanQuality || '').toLowerCase();
+                        let prefQ = '';
+                        if (qClean.includes('480p')) prefQ = '480p';
+                        else if (qClean.includes('1080p')) prefQ = '1080p';
+                        else if (qClean.includes('720p')) prefQ = '720p';
+
+                        const chosenDl = (prefQ ? epDetails.downloadQualities.find(q => q.quality.toLowerCase().includes(prefQ)) : null) ||
+                                         epDetails.downloadQualities.find(q => q.quality.toLowerCase().includes(qClean)) ||
+                                         epDetails.downloadQualities.find(q => q.quality.toLowerCase().includes('720p')) ||
+                                         epDetails.downloadQualities.find(q => q.quality.toLowerCase().includes('480p')) ||
+                                         epDetails.downloadQualities.find(q => q.quality.toLowerCase().includes('1080p')) ||
+                                         epDetails.downloadQualities[0];
+                        if (chosenDl?.ztUrl) {
+                            finalVidUrl = chosenDl.ztUrl;
+                            console.log(`[STREAM CZ] Selected episode quality link: ${chosenDl.label} -> ${finalVidUrl}`);
+                        }
+                    }
+                } catch (epScrapeErr) {
+                    console.warn("[STREAM CZ] Episode scrape note:", epScrapeErr.message);
+                }
+                if (finalVidUrl.includes('cinesubz.net/episodes/')) {
+                    const epPage = await axios.get(finalVidUrl, { headers: HEADERS, timeout: 15000 });
+                    const $ep = cheerio.load(epPage.data);
+                    const zt = $ep('a[href*="/api-"]').attr('href') || $ep('.movie-download-button').attr('href') || $ep('a[href*="zt-links"]').attr('href') || $ep('a[href*="/download/"]').attr('href');
+                    if (zt) finalVidUrl = zt;
+                }
+            }
+            if (finalVidUrl.includes('zt-links') || finalVidUrl.includes('/server') || finalVidUrl.includes('cinesubz.net/api-') || finalVidUrl.includes('cinesubz.net/movies/') || finalVidUrl.includes('/download/')) {
+                const resolved = await resolveDirectVideo(finalVidUrl);
+                if (resolved?.url) {
+                    finalVidUrl = resolved.url;
+                    if (resolved.headers) extraStreamHeaders = { ...extraStreamHeaders, ...resolved.headers };
+                }
+            }
+            if (finalVidUrl.includes('cinesubz.net') && !finalVidUrl.match(/\.(mp4|mkv)(\?|$)/i)) {
+                try {
+                    const epRes = await axios.get(`${CZ2_API}/dl-links?url=${encodeURIComponent(finalVidUrl)}`, { timeout: 15000, headers: HEADERS });
+                    const arr = epRes.data?.downloadLinks || epRes.data?.result || epRes.data?.data || [];
+                    for (let item of arr) {
+                        let u = item.direct_mp4_url || item.url || item.link;
+                        if (u && typeof u === 'string' && u.startsWith('http')) {
+                            finalVidUrl = u;
+                            break;
+                        }
+                    }
+                } catch (_) {}
+            }
+        } catch (czErr) {
+            console.warn("[STREAM CZ RESOLVE NOTE]:", czErr.message);
+        }
+    }
+
+    // 2. CINESUBZ 2 RESOLUTION
+    if (source === 'cinesubz2') {
+        if (finalVidUrl.includes('cinesubz.net') || finalVidUrl.includes('/episodes/') || !finalVidUrl.match(/\.(mp4|mkv)(\?|$)/i)) {
+            try {
+                const epRes = await axios.get(`${CZ2_API}/dl-links?url=${encodeURIComponent(finalVidUrl)}`, { timeout: 18000, headers: HEADERS });
+                const arr = epRes.data?.downloadLinks || epRes.data?.result || epRes.data?.data || [];
+                for (let item of arr) {
+                    let u = item.direct_mp4_url || item.url || item.link;
+                    if (u && typeof u === 'string' && u.startsWith('http')) {
+                        finalVidUrl = u.replace('avatarzone.online', 'terracloud2.site');
+                        break;
+                    }
+                }
+            } catch (epErr) {
+                console.error("[CZ2] Failed to resolve link:", epErr.message);
+            }
+        }
+        if (finalVidUrl.includes('avatarzone.online')) {
+            finalVidUrl = finalVidUrl.replace('avatarzone.online', 'terracloud2.site');
+        }
+    }
+
+    // 3. SINHALASUB NATIVE RESOLUTION
+    if (source === 'sinhalasub2' || finalVidUrl.includes('sinhalasub.lk')) {
+        try {
+            if (finalVidUrl.includes('/episodes/') || finalVidUrl.includes('/movies/')) {
+                const det = await getSinhalasubDetails(finalVidUrl);
+                if (det.downloadOptions && det.downloadOptions.length > 0) {
+                    const pref = det.downloadOptions.find(o => o.linkPageUrl.includes('pixeldrain') || o.server.toLowerCase().includes('pixel')) || det.downloadOptions[0];
+                    finalVidUrl = pref.linkPageUrl;
+                }
+            }
+            if (finalVidUrl.includes('/links/')) {
+                const resolved = await resolveSinhalasubLink(finalVidUrl);
+                if (resolved) finalVidUrl = resolved;
+            }
+        } catch (_) {}
+    }
+
+    // CARTOONS.LK RESOLUTION
+    if (source === 'cartoonslk' || finalVidUrl.startsWith('cartoonslk://')) {
+        try {
+            const parsedU = new URL(finalVidUrl);
+            const pId = parsedU.hostname || parsedU.pathname.replace(/^\/\//, '');
+            const nonce = parsedU.searchParams.get('nonce');
+            const type = parsedU.searchParams.get('type') || 'single';
+            const epIdx = parsedU.searchParams.get('episodeIndex') || '0';
+            const lIdx = parsedU.searchParams.get('linkIndex') || '0';
+            const pUrl = parsedU.searchParams.get('pageUrl') || 'https://cartoons.lk/';
+
+            const streamUrl = await resolveCartoonsLkStream({
+                pageUrl: decodeURIComponent(pUrl),
+                postId: pId,
+                nonce,
+                type,
+                episodeIndex: parseInt(epIdx),
+                linkIndex: parseInt(lIdx)
+            });
+            if (streamUrl) finalVidUrl = streamUrl;
+        } catch (clkErr) {
+            console.error("[STREAM CARTOONSLK ERROR]:", clkErr.message);
+        }
+        if (finalVidUrl.startsWith('cartoonslk://')) {
+            throw new Error('Cartoons.lk stream link could not be resolved');
+        }
+    }
+
+    // SINHALACARTOONS RESOLUTION
+    if (source === 'slcartoons' && !finalVidUrl.match(/\.(mp4|mkv)(\?|$)/i)) {
+        try {
+            const scDet = await getSinhalaCartoonsDetails(finalVidUrl);
+            if (scDet.downloads.length > 0) finalVidUrl = scDet.downloads[0].resolvedUrl;
+        } catch (_) {}
+    }
+
+    // 4. THENKIRI KDRAMA RESOLUTION
+    if (source === 'kdrama' || finalVidUrl.includes('downloadwella.com')) {
+        try {
+            const direct = await getDirectLinkThenkiri(finalVidUrl, HEADERS['User-Agent']);
+            if (direct) finalVidUrl = direct;
+        } catch (_) {}
+    }
+
+    // 5. HELAFLIX RESOLUTION
+    if (source === 'helaflix') {
+        try {
+            const hela = await resolveUniversalDownloadHela(finalVidUrl);
+            if (hela?.downloadUrl) finalVidUrl = hela.downloadUrl;
+        } catch (_) {}
+    }
+
+    // 6. PIRATELK RESOLUTION
+    if (source === 'piratelk') {
+        if (finalVidUrl.includes('pixeldrain.com/u/')) {
+            finalVidUrl = finalVidUrl.replace('pixeldrain.com/u/', 'pixeldrain.com/api/file/');
+        }
+        const gId = extractGdriveFileId(finalVidUrl);
+        if (gId) {
+            finalVidUrl = `https://drive.usercontent.google.com/download?id=${gId}&export=download&authuser=0`;
+        }
+    }
+
+    // 7. DINKAMOVIES RESOLUTION
+    if (source === 'dinkamovies') {
+        let fileId = extractGdriveFileId(finalVidUrl);
+        if (fileId) {
+            finalVidUrl = `https://sadew.sadewrashmika069.workers.dev/download?key=sadew123&id=${fileId}`;
+        }
+    }
+
+    if (finalVidUrl && finalVidUrl.startsWith('http') && !finalVidUrl.includes('cinesubz.net/episodes/') && !finalVidUrl.includes('cinesubz.net/movies/')) {
+        resolvedUrlCache.set(cacheKey, {
+            finalVidUrl,
+            extraStreamHeaders,
+            expiresAt: Date.now() + 30 * 60 * 1000
+        });
+    }
+
+    return { finalVidUrl, extraStreamHeaders };
+}
+
+function readStreamFirstChunk(stream, timeoutMs = 25000) {
+    return new Promise((resolve, reject) => {
+        let settled = false;
+        const timer = setTimeout(() => {
+            if (!settled) {
+                settled = true;
+                try { stream.destroy(); } catch (_) {}
+                reject(new Error('Stream first-chunk timeout'));
+            }
+        }, timeoutMs);
+        const done = (fn, val) => {
+            if (!settled) {
+                settled = true;
+                clearTimeout(timer);
+                fn(val);
+            }
+        };
+        stream.once('data', (chunk) => done(resolve, chunk));
+        stream.once('error', (err) => done(reject, err));
+        stream.once('end', () => done(reject, new Error('Empty video stream')));
+        stream.once('close', () => done(reject, new Error('Stream closed before data')));
+    });
+}
+
+function createSegmentedRangeStream({ finalVidUrl, streamHeaders, firstChunk, totalSize, concurrency = 6, chunkSize = 4 * 1024 * 1024, onProgress }) {
+    const outStream = new PassThrough({ highWaterMark: 4 * 1024 * 1024 });
+    const ac = new AbortController();
+    let aborted = false;
+
+    const cleanup = () => {
+        if (!aborted) {
+            aborted = true;
+            try { ac.abort(); } catch (_) {}
+        }
+    };
+    outStream.on('close', cleanup);
+    outStream.on('error', cleanup);
+
+    const ranges = [];
+    for (let pos = firstChunk.length; pos < totalSize; pos += chunkSize) {
+        ranges.push({ start: pos, end: Math.min(totalSize - 1, pos + chunkSize - 1) });
+    }
+
+    const readyChunks = new Map();
+    let nextToFetch = 0;
+    let nextToWrite = 0;
+    let transferredBytes = firstChunk.length;
+    let lastUpdate = 0;
+
+    outStream.write(firstChunk);
+
+    const flush = async () => {
+        while (!aborted && readyChunks.has(nextToWrite)) {
+            const buf = readyChunks.get(nextToWrite);
+            readyChunks.delete(nextToWrite);
+            nextToWrite++;
+            transferredBytes += buf.length;
+            const now = Date.now();
+            if (onProgress && (now - lastUpdate > 250 || nextToWrite === ranges.length)) {
+                lastUpdate = now;
+                onProgress(transferredBytes, totalSize);
+            }
+            const ok = outStream.write(buf);
+            if (!ok && !aborted) {
+                await new Promise(resolve => outStream.once('drain', resolve));
+            }
+        }
+        if (!aborted && nextToWrite >= ranges.length) {
+            outStream.end();
+        }
+    };
+
+    let flushing = false;
+    let flushPending = false;
+    const triggerFlush = async () => {
+        if (flushing) {
+            flushPending = true;
+            return;
+        }
+        flushing = true;
+        try {
+            do {
+                flushPending = false;
+                await flush();
+            } while (flushPending && !aborted);
+        } finally {
+            flushing = false;
+        }
+    };
+
+    const downloadChunkWithRetry = async (idx) => {
+        const { start, end } = ranges[idx];
+        for (let t = 0; t < 3 && !aborted; t++) {
+            try {
+                const res = await axios.get(finalVidUrl, {
+                    responseType: 'arraybuffer',
+                    timeout: 30000,
+                    signal: ac.signal,
+                    headers: { ...streamHeaders, Range: `bytes=${start}-${end}` },
+                    maxRedirects: 10,
+                    httpsAgent
+                });
+                const buf = Buffer.isBuffer(res.data) ? res.data : Buffer.from(res.data);
+                if (buf.length > 0) return buf;
+            } catch (e) {
+                if (aborted) return null;
+                if (t === 2) throw e;
+                await new Promise(r => setTimeout(r, 800 * (t + 1)));
+            }
+        }
+        return null;
+    };
+
+    (async () => {
+        try {
+            if (ranges.length === 0) {
+                outStream.end();
+                return;
+            }
+            const worker = async () => {
+                while (!aborted) {
+                    while (!aborted && (nextToFetch - nextToWrite) >= concurrency + 3) {
+                        await new Promise(r => setTimeout(r, 30));
+                    }
+                    if (aborted) return;
+                    const idx = nextToFetch++;
+                    if (idx >= ranges.length) return;
+                    const buf = await downloadChunkWithRetry(idx);
+                    if (aborted || !buf) return;
+                    readyChunks.set(idx, buf);
+                    triggerFlush().catch(() => {});
+                }
+            };
+            const numWorkers = Math.min(concurrency, ranges.length);
+            await Promise.all(Array.from({ length: numWorkers }, worker));
+        } catch (err) {
+            if (!aborted) {
+                cleanup();
+                outStream.destroy(err);
+            }
+        }
+    })();
+
+    return { stream: outStream, cleanup };
+}
+
+async function downloadParallelToFile({ finalVidUrl, streamHeaders, firstChunk, totalSize, filePath, onProgress }) {
+    const fd = await fs.promises.open(filePath, 'w');
+    const ac = new AbortController();
+    const CHUNK_SIZE = 8 * 1024 * 1024;
+    const CONCURRENCY = 8;
+
+    try {
+        await fd.write(firstChunk, 0, firstChunk.length, 0);
+        let transferredBytes = firstChunk.length;
+        let lastUpdate = 0;
+
+        const ranges = [];
+        for (let pos = firstChunk.length; pos < totalSize; pos += CHUNK_SIZE) {
+            ranges.push({ start: pos, end: Math.min(totalSize - 1, pos + CHUNK_SIZE - 1) });
+        }
+        let nextIdx = 0;
+        const worker = async () => {
+            while (true) {
+                const idx = nextIdx++;
+                if (idx >= ranges.length) return;
+                const { start, end } = ranges[idx];
+                let buf = null;
+                for (let t = 0; t < 3; t++) {
+                    try {
+                        const res = await axios.get(finalVidUrl, {
+                            responseType: 'arraybuffer',
+                            timeout: 35000,
+                            signal: ac.signal,
+                            headers: { ...streamHeaders, Range: `bytes=${start}-${end}` },
+                            maxRedirects: 10,
+                            httpsAgent
+                        });
+                        buf = Buffer.isBuffer(res.data) ? res.data : Buffer.from(res.data);
+                        if (buf.length > 0) break;
+                    } catch (e) {
+                        if (t === 2) throw e;
+                        await new Promise(r => setTimeout(r, 800));
+                    }
+                }
+                if (buf) {
+                    await fd.write(buf, 0, buf.length, start);
+                    transferredBytes += buf.length;
+                    const now = Date.now();
+                    if (onProgress && (now - lastUpdate > 250 || transferredBytes >= totalSize)) {
+                        lastUpdate = now;
+                        onProgress(transferredBytes, totalSize);
+                    }
+                }
+            }
+        };
+        await Promise.all(Array.from({ length: Math.min(CONCURRENCY, ranges.length) }, worker));
+    } catch (err) {
+        try { ac.abort(); } catch (_) {}
+        throw err;
+    } finally {
+        await fd.close().catch(() => {});
+    }
+}
+
+async function splitVideoIntoParts(inputPath, outDir, baseName, ext) {
+    const { spawn } = require('child_process');
+    const probeDuration = () => new Promise((resolve) => {
+        const ff = spawn(ffmpegPath, ['-i', inputPath]);
+        let stderr = '';
+        ff.stderr.on('data', d => { stderr += d.toString(); });
+        ff.on('close', () => {
+            const m = stderr.match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/);
+            if (m) {
+                const sec = parseInt(m[1]) * 3600 + parseInt(m[2]) * 60 + parseFloat(m[3]);
+                resolve(sec);
+            } else {
+                resolve(0);
+            }
+        });
+        ff.on('error', () => resolve(0));
+    });
+
+    const totalSec = await probeDuration();
+    const stat = await fs.promises.stat(inputPath);
+    const numParts = Math.max(2, Math.ceil(stat.size / (1.85 * 1024 * 1024 * 1024)));
+    const segSec = totalSec > 20 ? Math.ceil(totalSec / numParts) : 3600;
+    const outPattern = path.join(outDir, `${baseName}_part%02d.${ext}`);
+
+    await new Promise((resolve, reject) => {
+        const ff = spawn(ffmpegPath, [
+            '-y', '-i', inputPath,
+            '-c', 'copy',
+            '-f', 'segment',
+            '-segment_time', String(segSec),
+            '-reset_timestamps', '1',
+            '-map', '0',
+            outPattern
+        ]);
+        let errTxt = '';
+        ff.stderr.on('data', d => { if (errTxt.length < 2000) errTxt += d.toString(); });
+        ff.on('close', code => {
+            if (code === 0) resolve();
+            else reject(new Error(`ffmpeg split exited with ${code}: ${errTxt.slice(-200)}`));
+        });
+        ff.on('error', reject);
+    });
+
+    const files = (await fs.promises.readdir(outDir))
+        .filter(f => f.startsWith(`${baseName}_part`) && f.endsWith(`.${ext}`))
+        .sort()
+        .map(f => path.join(outDir, f));
+    return files;
+}
+
 router.post('/api/send-movie', async (req, res) => {
     let clientIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'unknown';
     if (typeof clientIp === 'string' && clientIp.includes(',')) {
@@ -2413,55 +2972,51 @@ router.post('/api/send-movie', async (req, res) => {
             const currentTask = this;
             currentTask.info.status = 'running';
 
-            const sock = await getReadySocket(dynamicBotNumber, 15000);
+            const isBatch = typeof batchIndex !== 'undefined';
+            const isFirstInBatch = !isBatch || Number(batchIndex) === 0;
+            const baseMovieKey = cleanTitle
+                .toLowerCase()
+                .replace(/sinhala subtitles|සිංහල උපසිරැසි|sinhala sub|subtitles|\(\d{4}\)|\d{4}/gi, '')
+                .replace(/[^a-z0-9]/g, '')
+                .trim();
+            const detailsKey = `${baseMovieKey || normKey}_${dynamicGroupJid}`;
+
+            const shouldSendDetailsCard = isBatch
+                ? (batchIndex === 0 && !sentDetailsCardTracker.has(detailsKey))
+                : !sentDetailsCardTracker.has(detailsKey);
+
+            // ⚡ PARALLEL STAGE 1: Start Socket, Video URL Resolution, AI Summary & Poster Download ALL AT ONCE!
+            const sockPromise = getReadySocket(dynamicBotNumber, 15000);
+            const urlPromise = resolveVideoSourceUrl({ url, source, cleanQuality }).catch(err => ({ _err: err }));
+            const summaryPromise = shouldSendDetailsCard
+                ? Promise.race([getGeminiSummary(verifiedTitle), new Promise(r => setTimeout(() => r(''), 8000))]).catch(() => '')
+                : Promise.resolve('');
+            const posterPromise = finalPoster ? fetchPosterAndThumb(finalPoster, source) : Promise.resolve({ posterBuffer: null, thumbBuffer: null });
+
+            const [sock, { posterBuffer, thumbBuffer }] = await Promise.all([sockPromise, posterPromise]);
             if (!sock) {
                 console.error("[QUEUE] No active WhatsApp socket available. Task aborted.");
                 return;
             }
 
+            let cachedPosterThumbnail = thumbBuffer || null;
+
             if (!sock._groupWarmed) {
-                try {
-                    await Promise.race([
-                        sock.groupMetadata(dynamicGroupJid),
-                        new Promise(r => setTimeout(r, 6000))
-                    ]).catch(() => {});
-                    sock._groupWarmed = true;
-                } catch(e) {}
+                sock.groupMetadata(dynamicGroupJid).then(() => { sock._groupWarmed = true; }).catch(() => {});
             }
 
             try {
-                const isBatch = typeof batchIndex !== 'undefined';
-                const isFirstInBatch = !isBatch || Number(batchIndex) === 0;
-                const baseMovieKey = cleanTitle
-                    .toLowerCase()
-                    .replace(/sinhala subtitles|සිංහල උපසිරැසි|sinhala sub|subtitles|\(\d{4}\)|\d{4}/gi, '')
-                    .replace(/[^a-z0-9]/g, '')
-                    .trim();
-                const detailsKey = `${baseMovieKey || normKey}_${dynamicGroupJid}`;
-
-                let cachedPosterThumbnail = null;
-
-                // 1. Send details card (tracked for ALL requests with 15min TTL to eliminate duplicate card deliveries)
-                const shouldSendDetailsCard = isBatch 
-                    ? (batchIndex === 0 && !sentDetailsCardTracker.has(detailsKey)) 
-                    : !sentDetailsCardTracker.has(detailsKey);
-
+                // 1. Send details card concurrently (starts right away without waiting for video probe!)
+                let cardUploadPromise = Promise.resolve();
                 if (shouldSendDetailsCard) {
                     sentDetailsCardTracker.add(detailsKey);
                     setTimeout(() => sentDetailsCardTracker.delete(detailsKey), 15 * 60 * 1000);
 
                     const exactBotJid = sock.user?.id ? (sock.user.id.split(':')[0] + '@s.whatsapp.net') : (dynamicBotNumber + '@s.whatsapp.net');
                     const adminInboxText = `📌 *New Request Started!*\n🎬 *Title:* ${verifiedTitle}\n✨ *Quality:* ${cleanQuality}\n👤 *By:* ${cleanReqName}\n📞 *Number:* ${cleanReqNum}\n🌐 *IP:* ${clientIp}`;
-                    
                     sendMediaSafely(sock, exactBotJid, { text: adminInboxText }, 5000).catch(() => {});
 
-                    // Generate complete AI summary with 4s max race so thumbnail sends fast
-                    let aiSummary = "";
-                    try {
-                        const sumPromise = getGeminiSummary(verifiedTitle);
-                        const timeoutPromise = new Promise(resolve => setTimeout(() => resolve(""), 4000));
-                        aiSummary = await Promise.race([sumPromise, timeoutPromise]);
-                    } catch(e) {}
+                    const aiSummary = await summaryPromise;
 
                     let cap = `*↳ ❝ [🎬 𝗡𝗘𝗪 𝗠𝗢𝗩𝗜𝗘 𝗔𝗥𝗥𝗜𝗩𝗔𝗟 🎬] ¡! ❞*\n\n`;
                     cap += `🎬 *Title:* ${verifiedTitle}\n`;
@@ -2477,267 +3032,52 @@ router.post('/api/send-movie', async (req, res) => {
                         cap += `\n👤 *Required By:* ${cleanReqName}`;
                     }
 
-                    let cardSent = false;
-                    let attemptedImageSend = false;
-                    if (finalPoster) {
-                        let posterBuffer = null;
-                        try {
-                            const pHeaders = { ...HEADERS };
-                            if (finalPoster.includes('tamilmv') || source === '1tamilmv') {
-                                pHeaders['Referer'] = 'https://www.1tamilmv.rocks/';
-                            } else if (finalPoster.includes('cinesubz')) {
-                                pHeaders['Referer'] = 'https://cinesubz.net/';
+                    cardUploadPromise = (async () => {
+                        let cardSent = false;
+                        if (finalPoster) {
+                            try {
+                                const imgPayload = posterBuffer
+                                    ? { image: posterBuffer, caption: cap, mimetype: 'image/jpeg' }
+                                    : { image: { url: finalPoster }, caption: cap, mimetype: 'image/jpeg' };
+                                await sendMediaSafely(sock, dynamicGroupJid, imgPayload, 50000);
+                                cardSent = true;
+                            } catch (sendErr) {
+                                console.log("[SEND] Poster image send note:", sendErr.message);
                             }
-                            const imgRes = await axios.get(finalPoster, { responseType: 'arraybuffer', timeout: 5000, headers: pHeaders });
-                            if (imgRes.data && imgRes.data.length > 500) {
-                                const rawBuf = Buffer.from(imgRes.data);
-                                posterBuffer = await ensureJpegBuffer(rawBuf);
-                                cachedPosterThumbnail = await createDocumentThumbnail(posterBuffer);
-                            }
-                        } catch (fetchErr) {
-                            console.log("[SEND] Poster image buffer fetch note:", fetchErr.message);
                         }
-
-                        try {
-                            attemptedImageSend = true;
-                            const imgPayload = posterBuffer 
-                                ? { image: posterBuffer, caption: cap, mimetype: 'image/jpeg' } 
-                                : { image: { url: finalPoster }, caption: cap, mimetype: 'image/jpeg' };
-                            await sendMediaSafely(sock, dynamicGroupJid, imgPayload, 50000);
-                            cardSent = true;
-                        } catch (sendErr) {
-                            console.log("[SEND] Poster image send note:", sendErr.message);
+                        if (!cardSent) {
+                            try {
+                                await sendMediaSafely(sock, dynamicGroupJid, { text: cap }, 20000);
+                            } catch (e) {}
                         }
-                    }
-                    // Only send text card if there was NO poster available to send
-                    if (!cardSent && !attemptedImageSend) {
-                        try {
-                            await sendMediaSafely(sock, dynamicGroupJid, { text: cap }, 20000);
-                            cardSent = true;
-                        } catch(e) {}
-                    }
+                    })();
                 }
 
-                // 2. Direct Video Stream & Upload with 3-attempt auto-retry
+                // Wait for card + resolved video URL before starting video transfer
+                const [, resolvedInit] = await Promise.all([cardUploadPromise, urlPromise]);
+
+                // 2. High-Speed Video Stream & Upload with 3-attempt auto-retry
                 let streamUploaded = false;
                 let lastError = null;
                 const maxRetries = 3;
 
                 for (let attempt = 1; attempt <= maxRetries && !streamUploaded; attempt++) {
+                    let tempFilesToClean = [];
+                    let activeCleanup = null;
                     try {
                         if (attempt > 1) {
-                            console.log(`[STREAM] ⏳ Connection drop or error. Waiting 3 seconds before auto-retry (${attempt}/${maxRetries})...`);
-                            await new Promise(r => setTimeout(r, 3000));
+                            console.log(`[STREAM] ⏳ Connection drop or error. Waiting 2 seconds before auto-retry (${attempt}/${maxRetries})...`);
+                            await new Promise(r => setTimeout(r, 2000));
                         }
 
                         console.log(`[STREAM] 🚀 Attempt ${attempt}/${maxRetries} starting for: ${verifiedTitle} (${cleanQuality})`);
-                        let finalVidUrl = url;
-                        let extraStreamHeaders = {};
 
-                        if (finalVidUrl.startsWith('moviebox://')) {
-                            try {
-                                const parsedMb = new URL(finalVidUrl.replace('moviebox://', 'https://mbx/'));
-                                const subjectId = parsedMb.hostname === 'mbx' ? parsedMb.pathname.replace(/^\//, '').split('/')[0] : parsedMb.hostname;
-                                const qualityReq = parsedMb.searchParams.get('quality') || '720p';
-                                const dlApi = `${MOVIEBOX_API_BASE}/api/download/${subjectId}?quality=${qualityReq}&api_key=${MOVIEBOX_KEY}`;
-                                const mbRes = await axios.get(dlApi, {
-                                    headers: { 'X-API-Key': MOVIEBOX_KEY, 'User-Agent': 'Mozilla/5.0' },
-                                    timeout: 15000
-                                });
-                                const streamLink = mbRes.data?.data?.url || mbRes.data?.url || mbRes.data?.download_url;
-                                if (streamLink && streamLink.startsWith('http')) {
-                                    finalVidUrl = streamLink;
-                                } else {
-                                    const stApi = `${MOVIEBOX_API_BASE}/api/stream/${subjectId}?api_key=${MOVIEBOX_KEY}`;
-                                    const stRes = await axios.get(stApi, {
-                                        headers: { 'X-API-Key': MOVIEBOX_KEY, 'User-Agent': 'Mozilla/5.0' },
-                                        timeout: 15000
-                                    });
-                                    const altLink = stRes.data?.data?.url || stRes.data?.url || stRes.data?.stream_url;
-                                    if (altLink && altLink.startsWith('http')) finalVidUrl = altLink;
-                                }
-                            } catch (mbErr) {
-                                console.error("[STREAM MOVIEBOX ERROR]:", mbErr.message);
-                            }
-                        }
+                        let resolvedData = (attempt === 1 && resolvedInit && !resolvedInit._err)
+                            ? resolvedInit
+                            : await resolveVideoSourceUrl({ url, source, cleanQuality });
 
-                        // 1. CINESUBZ PURE NATIVE RESOLUTION
-                        if (source === 'cinesubz' || finalVidUrl.includes('cinesubz.net') || finalVidUrl.includes('zt-links') || finalVidUrl.includes('wodocloud') || finalVidUrl.includes('supercloud') || finalVidUrl.includes('/server') || finalVidUrl.includes('/api-')) {
-                            try {
-                                if (finalVidUrl.includes('cinesubz.net/episodes/')) {
-                                    console.log(`[STREAM CZ] Scraping episode detail page: ${finalVidUrl}`);
-                                    try {
-                                        const epDetails = await scrapeCineSubzDetails(finalVidUrl);
-                                        if (epDetails.downloadQualities && epDetails.downloadQualities.length > 0) {
-                                            const qClean = cleanQuality.toLowerCase();
-                                            let prefQ = '';
-                                            if (qClean.includes('480p')) prefQ = '480p';
-                                            else if (qClean.includes('1080p')) prefQ = '1080p';
-                                            else if (qClean.includes('720p')) prefQ = '720p';
-
-                                            const chosenDl = (prefQ ? epDetails.downloadQualities.find(q => q.quality.toLowerCase().includes(prefQ)) : null) ||
-                                                             epDetails.downloadQualities.find(q => q.quality.toLowerCase().includes(qClean)) ||
-                                                             epDetails.downloadQualities.find(q => q.quality.toLowerCase().includes('720p')) ||
-                                                             epDetails.downloadQualities.find(q => q.quality.toLowerCase().includes('480p')) ||
-                                                             epDetails.downloadQualities.find(q => q.quality.toLowerCase().includes('1080p')) ||
-                                                             epDetails.downloadQualities[0];
-                                            if (chosenDl?.ztUrl) {
-                                                finalVidUrl = chosenDl.ztUrl;
-                                                console.log(`[STREAM CZ] Selected episode quality link: ${chosenDl.label} -> ${finalVidUrl}`);
-                                            }
-                                        }
-                                    } catch (epScrapeErr) {
-                                        console.warn("[STREAM CZ] Episode scrape note:", epScrapeErr.message);
-                                    }
-                                    // Fallback: direct page element search for download button / api link
-                                    if (finalVidUrl.includes('cinesubz.net/episodes/')) {
-                                        const epPage = await axios.get(finalVidUrl, { headers: HEADERS, timeout: 20000 });
-                                        const $ep = cheerio.load(epPage.data);
-                                        const zt = $ep('a[href*="/api-"]').attr('href') || $ep('.movie-download-button').attr('href') || $ep('a[href*="zt-links"]').attr('href') || $ep('a[href*="/download/"]').attr('href');
-                                        if (zt) finalVidUrl = zt;
-                                    }
-                                }
-                                if (finalVidUrl.includes('zt-links') || finalVidUrl.includes('/server') || finalVidUrl.includes('cinesubz.net/api-') || finalVidUrl.includes('cinesubz.net/movies/') || finalVidUrl.includes('/download/')) {
-                                    const resolved = await resolveDirectVideo(finalVidUrl);
-                                    if (resolved?.url) {
-                                        finalVidUrl = resolved.url;
-                                        if (resolved.headers) {
-                                            extraStreamHeaders = { ...extraStreamHeaders, ...resolved.headers };
-                                        }
-                                    }
-                                }
-                                // Fallback: If still an HTML URL or resolve failed, try CZ2 dl-links API
-                                if (finalVidUrl.includes('cinesubz.net') && !finalVidUrl.match(/\.(mp4|mkv)(\?|$)/i)) {
-                                    try {
-                                        console.log(`[CZ STREAM FALLBACK] Attempting CZ2 resolution for: ${finalVidUrl}`);
-                                        const epRes = await axios.get(`${CZ2_API}/dl-links?url=${encodeURIComponent(finalVidUrl)}`, { timeout: 20000, headers: HEADERS });
-                                        const arr = epRes.data?.downloadLinks || epRes.data?.result || epRes.data?.data || [];
-                                        for (let item of arr) {
-                                            let u = item.direct_mp4_url || item.url || item.link;
-                                            if (u && typeof u === 'string' && u.startsWith('http')) {
-                                                finalVidUrl = u;
-                                                break;
-                                            }
-                                        }
-                                    } catch (_) {}
-                                }
-                            } catch (czErr) {
-                                console.warn("[STREAM CZ RESOLVE NOTE]:", czErr.message);
-                            }
-                        }
-
-                        // 2. CINESUBZ 2 RESOLUTION
-                        if (source === 'cinesubz2') {
-                            if (finalVidUrl.includes('cinesubz.net') || finalVidUrl.includes('/episodes/') || !finalVidUrl.match(/\.(mp4|mkv)(\?|$)/i)) {
-                                try {
-                                    console.log(`[CZ2] Resolving direct stream link for: ${finalVidUrl}`);
-                                    const epRes = await axios.get(`${CZ2_API}/dl-links?url=${encodeURIComponent(finalVidUrl)}`, { timeout: 25000, headers: HEADERS });
-                                    const arr = epRes.data?.downloadLinks || epRes.data?.result || epRes.data?.data || [];
-                                    for (let item of arr) {
-                                        let u = item.direct_mp4_url || item.url || item.link;
-                                        if (u && typeof u === 'string' && u.startsWith('http')) {
-                                            finalVidUrl = u.replace('avatarzone.online', 'terracloud2.site');
-                                            break;
-                                        }
-                                    }
-                                } catch (epErr) {
-                                    console.error("[CZ2] Failed to resolve link:", epErr.message);
-                                }
-                            }
-                            if (finalVidUrl.includes('avatarzone.online')) {
-                                finalVidUrl = finalVidUrl.replace('avatarzone.online', 'terracloud2.site');
-                            }
-                        }
-
-                        // 3. SINHALASUB NATIVE RESOLUTION
-                        if (source === 'sinhalasub2' || finalVidUrl.includes('sinhalasub.lk')) {
-                            try {
-                                if (finalVidUrl.includes('/episodes/') || finalVidUrl.includes('/movies/')) {
-                                    const det = await getSinhalasubDetails(finalVidUrl);
-                                    if (det.downloadOptions && det.downloadOptions.length > 0) {
-                                        const pref = det.downloadOptions.find(o => o.linkPageUrl.includes('pixeldrain') || o.server.toLowerCase().includes('pixel')) || det.downloadOptions[0];
-                                        finalVidUrl = pref.linkPageUrl;
-                                    }
-                                }
-                                if (finalVidUrl.includes('/links/')) {
-                                    const resolved = await resolveSinhalasubLink(finalVidUrl);
-                                    if (resolved) finalVidUrl = resolved;
-                                }
-                            } catch (_) {}
-                        }
-
-                        // CARTOONS.LK RESOLUTION
-                        if (source === 'cartoonslk' || finalVidUrl.startsWith('cartoonslk://')) {
-                            try {
-                                const parsedU = new URL(finalVidUrl);
-                                const pId = parsedU.hostname || parsedU.pathname.replace(/^\/\//, '');
-                                const nonce = parsedU.searchParams.get('nonce');
-                                const type = parsedU.searchParams.get('type') || 'single';
-                                const epIdx = parsedU.searchParams.get('episodeIndex') || '0';
-                                const lIdx = parsedU.searchParams.get('linkIndex') || '0';
-                                const pUrl = parsedU.searchParams.get('pageUrl') || 'https://cartoons.lk/';
-
-                                const streamUrl = await resolveCartoonsLkStream({
-                                    pageUrl: decodeURIComponent(pUrl),
-                                    postId: pId,
-                                    nonce,
-                                    type,
-                                    episodeIndex: parseInt(epIdx),
-                                    linkIndex: parseInt(lIdx)
-                                });
-                                if (streamUrl) finalVidUrl = streamUrl;
-                            } catch (clkErr) {
-                                console.error("[STREAM CARTOONSLK ERROR]:", clkErr.message);
-                            }
-                            if (finalVidUrl.startsWith('cartoonslk://')) {
-                                throw new Error('Cartoons.lk stream link could not be resolved');
-                            }
-                        }
-
-                        // SINHALACARTOONS RESOLUTION
-                        if (source === 'slcartoons' && !finalVidUrl.match(/\.(mp4|mkv)(\?|$)/i)) {
-                            try {
-                                const scDet = await getSinhalaCartoonsDetails(finalVidUrl);
-                                if (scDet.downloads.length > 0) {
-                                    finalVidUrl = scDet.downloads[0].resolvedUrl;
-                                }
-                            } catch (_) {}
-                        }
-
-                        // 4. THENKIRI KDRAMA RESOLUTION
-                        if (source === 'kdrama' || finalVidUrl.includes('downloadwella.com')) {
-                            try {
-                                const direct = await getDirectLinkThenkiri(finalVidUrl, HEADERS['User-Agent']);
-                                if (direct) finalVidUrl = direct;
-                            } catch (_) {}
-                        }
-
-                        // 5. HELAFLIX RESOLUTION
-                        if (source === 'helaflix') {
-                            try {
-                                const hela = await resolveUniversalDownloadHela(finalVidUrl);
-                                if (hela?.downloadUrl) finalVidUrl = hela.downloadUrl;
-                            } catch (_) {}
-                        }
-
-                        // 6. PIRATELK RESOLUTION
-                        if (source === 'piratelk') {
-                            if (finalVidUrl.includes('pixeldrain.com/u/')) {
-                                finalVidUrl = finalVidUrl.replace('pixeldrain.com/u/', 'pixeldrain.com/api/file/');
-                            }
-                            const gId = extractGdriveFileId(finalVidUrl);
-                            if (gId) {
-                                finalVidUrl = `https://drive.usercontent.google.com/download?id=${gId}&export=download&authuser=0`;
-                            }
-                        }
-
-                        // 7. DINKAMOVIES RESOLUTION
-                        if (source === 'dinkamovies') {
-                            let fileId = extractGdriveFileId(finalVidUrl);
-                            if (fileId) {
-                                finalVidUrl = `https://sadew.sadewrashmika069.workers.dev/download?key=sadew123&id=${fileId}`;
-                            }
-                        }
+                        const finalVidUrl = resolvedData.finalVidUrl;
+                        const extraStreamHeaders = resolvedData.extraStreamHeaders || {};
 
                         const streamHeaders = {
                             'User-Agent': HEADERS['User-Agent'],
@@ -2747,56 +3087,52 @@ router.post('/api/send-movie', async (req, res) => {
                             ...extraStreamHeaders
                         };
 
-                        const streamRes = await axios({
+                        // Probe initial 64KB Range to check totalSize, Range support, and magic bytes simultaneously
+                        const initRes = await axios({
                             method: 'GET',
                             url: finalVidUrl,
                             responseType: 'stream',
-                            timeout: 45000,
-                            headers: streamHeaders,
+                            timeout: 30000,
+                            headers: { ...streamHeaders, Range: 'bytes=0-65535' },
                             maxRedirects: 10,
                             httpsAgent
                         });
 
-                        const ct = (streamRes.headers['content-type'] || '').toLowerCase();
-                        const cd = (streamRes.headers['content-disposition'] || '').toLowerCase();
+                        const ct = (initRes.headers['content-type'] || '').toLowerCase();
+                        const cd = (initRes.headers['content-disposition'] || '').toLowerCase();
                         if (ct.includes('text/html')) {
-                            try { streamRes.data.destroy(); } catch(e){}
+                            try { initRes.data.destroy(); } catch (e) {}
                             throw new Error("Server returned HTML page instead of video file");
                         }
 
-                        // Inspect first chunk to verify binary magic bytes (Matroska vs MP4)
-                        const firstChunk = await new Promise((resolve, reject) => {
-                            let settled = false;
-                            const timer = setTimeout(() => {
-                                if (!settled) {
-                                    settled = true;
-                                    try { streamRes.data.destroy(); } catch(_) {}
-                                    reject(new Error('Stream first-chunk timeout'));
-                                }
-                            }, 25000);
-                            const done = (fn, val) => {
-                                if (!settled) {
-                                    settled = true;
-                                    clearTimeout(timer);
-                                    fn(val);
-                                }
-                            };
-                            streamRes.data.once('data', (chunk) => done(resolve, chunk));
-                            streamRes.data.once('error', (err) => done(reject, err));
-                            streamRes.data.once('end', () => done(reject, new Error('Empty video stream')));
-                            streamRes.data.once('close', () => done(reject, new Error('Stream closed before data')));
-                        });
+                        let firstChunk = null;
+                        let totalSize = 0;
+                        let supportsRange = false;
+
+                        if (initRes.status === 206 && initRes.headers['content-range']) {
+                            const crMatch = initRes.headers['content-range'].match(/\/(\d+)/);
+                            if (crMatch) totalSize = parseInt(crMatch[1], 10);
+                            supportsRange = totalSize > 0;
+                            firstChunk = await new Promise((resolve, reject) => {
+                                const bufs = [];
+                                const timer = setTimeout(() => { try { initRes.data.destroy(); } catch (_) {} reject(new Error('Probe timeout')); }, 20000);
+                                initRes.data.on('data', d => bufs.push(d));
+                                initRes.data.on('end', () => { clearTimeout(timer); resolve(Buffer.concat(bufs)); });
+                                initRes.data.on('error', err => { clearTimeout(timer); reject(err); });
+                            });
+                            if (!firstChunk || firstChunk.length === 0) throw new Error('Empty initial range chunk');
+                        } else {
+                            totalSize = parseInt(initRes.headers['content-length'] || '0', 10);
+                            firstChunk = await readStreamFirstChunk(initRes.data, 25000);
+                        }
 
                         let detectedExt = 'mp4';
                         let detectedMime = 'video/mp4';
-
                         if (cd.includes('.mkv') || finalVidUrl.includes('.mkv') || ct.includes('matroska') || ct.includes('mkv')) {
                             detectedExt = 'mkv';
                             detectedMime = 'video/x-matroska';
                         }
-
                         if (firstChunk && Buffer.isBuffer(firstChunk) && firstChunk.length >= 4) {
-                            // EBML / Matroska magic bytes (0x1A 0x45 0xDF 0xA3)
                             if (firstChunk[0] === 0x1A && firstChunk[1] === 0x45 && firstChunk[2] === 0xDF && firstChunk[3] === 0xA3) {
                                 detectedExt = 'mkv';
                                 detectedMime = 'video/x-matroska';
@@ -2808,65 +3144,136 @@ router.post('/api/send-movie', async (req, res) => {
 
                         const safeMovieTitle = verifiedTitle.substring(0, 35).replace(/[^a-zA-Z0-9 ]/g, '').replace(/\s+/g, ' ').trim() || 'Movie';
                         const safeQualityForFile = cleanQuality.replace(/\.(mp4|mkv)$/i, '').replace(/[^a-zA-Z0-9\-.]/g, ' ').replace(/\s+/g, ' ').trim() || 'HD';
+                        const totalMB = totalSize > 0 ? (totalSize / (1024 * 1024)).toFixed(1) : 'Unknown';
+
+                        // 📦 CASE A: > 1.95 GB Movie -> Download fast & split into 2 playable parts with ffmpeg -c copy!
+                        if (totalSize > 1.95 * 1024 * 1024 * 1024) {
+                            try { initRes.data.destroy(); } catch (_) {}
+                            if (totalSize > 4.5 * 1024 * 1024 * 1024) {
+                                await sendMediaSafely(sock, dynamicGroupJid, { text: `⚠️ *File Too Large (>4.5GB)*\n🎬 ${verifiedTitle}\n🔗 ${url}` });
+                                streamUploaded = true;
+                                break;
+                            }
+                            if (!supportsRange) {
+                                await sendMediaSafely(sock, dynamicGroupJid, { text: `⚠️ *File Too Large (>2GB)*\n🎬 ${verifiedTitle}\n🔗 ${url}` });
+                                streamUploaded = true;
+                                break;
+                            }
+
+                            const fullTempPath = path.join(tempDir, `full_${taskId}.${detectedExt}`);
+                            tempFilesToClean.push(fullTempPath);
+
+                            if (currentTask) currentTask.progress = { percent: 1, transferredMB: '0.0', totalMB, status: 'uploading' };
+
+                            await downloadParallelToFile({
+                                finalVidUrl,
+                                streamHeaders,
+                                firstChunk,
+                                totalSize,
+                                filePath: fullTempPath,
+                                onProgress: (bytes, tot) => {
+                                    if (currentTask) {
+                                        currentTask.progress = {
+                                            percent: Math.min(80, Math.round((bytes / tot) * 80)),
+                                            transferredMB: (bytes / (1024 * 1024)).toFixed(1),
+                                            totalMB,
+                                            status: 'uploading'
+                                        };
+                                    }
+                                }
+                            });
+
+                            const partFiles = await splitVideoIntoParts(fullTempPath, tempDir, `split_${taskId}`, detectedExt);
+                            tempFilesToClean.push(...partFiles);
+                            try { await fs.promises.unlink(fullTempPath); } catch (_) {}
+
+                            for (let pIdx = 0; pIdx < partFiles.length; pIdx++) {
+                                const partPath = partFiles[pIdx];
+                                const partNum = pIdx + 1;
+                                const partTotal = partFiles.length;
+                                const partFileName = `${safeMovieTitle} - ${safeQualityForFile} (Part ${partNum} of ${partTotal}).${detectedExt}`;
+                                let partCaption = `🎬 *${verifiedTitle}* — *Part ${partNum}/${partTotal}*\n👤 *Required By:* ${cleanReqName}${dynamicFooter ? `\n> *${dynamicFooter}*` : ''}`;
+                                if (detectedExt === 'mkv') {
+                                    partCaption += '\n> 💡 *Tip:* MKV වීඩියෝ හොඳම ආකාරයෙන් නැරඹීමට VLC හෝ MX Player භාවිතා කරන්න.';
+                                }
+                                const docPayload = {
+                                    document: { stream: fs.createReadStream(partPath, { highWaterMark: 2 * 1024 * 1024 }) },
+                                    mimetype: detectedMime,
+                                    fileName: partFileName,
+                                    caption: partCaption
+                                };
+                                if (cachedPosterThumbnail && Buffer.isBuffer(cachedPosterThumbnail) && cachedPosterThumbnail.length > 50 && cachedPosterThumbnail.length <= 25000) {
+                                    docPayload.jpegThumbnail = cachedPosterThumbnail;
+                                }
+                                await sendMediaSafely(sock, dynamicGroupJid, docPayload, 1800000);
+                                try { await fs.promises.unlink(partPath); } catch (_) {}
+                            }
+
+                            if (currentTask) currentTask.progress = { percent: 100, transferredMB: totalMB, totalMB, status: 'completed' };
+                            streamUploaded = true;
+                            console.log(`[STREAM] ✅ Successfully split & sent >2GB movie: ${verifiedTitle} (${partFiles.length} parts)`);
+                            break;
+                        }
+
+                        // 🚀 CASE B: <= 1.95 GB -> Ultra-Fast Multi-Connection Segmented Range Streamer (or Single Stream Fallback)
                         let fileName = `${safeMovieTitle} - ${safeQualityForFile}.${detectedExt}`;
-
-                        let smallCaption = isBatch && !isFirstInBatch 
-                            ? `🎬 *${cleanQuality.replace(/\.(mp4|mkv)$/i, '')}*\n👤 *Required By:* ${cleanReqName}${dynamicFooter ? `\n> *${dynamicFooter}*` : ''}` 
+                        let smallCaption = isBatch && !isFirstInBatch
+                            ? `🎬 *${cleanQuality.replace(/\.(mp4|mkv)$/i, '')}*\n👤 *Required By:* ${cleanReqName}${dynamicFooter ? `\n> *${dynamicFooter}*` : ''}`
                             : `🎬 *${verifiedTitle}*${dynamicFooter ? `\n> *${dynamicFooter}*` : ''}`;
-
                         if (detectedExt === 'mkv') {
                             smallCaption += '\n> 💡 *Tip:* MKV වීඩියෝ හොඳම ආකාරයෙන් නැරඹීමට VLC හෝ MX Player භාවිතා කරන්න.';
                         }
 
-                        console.log(`[STREAM] 🚀 Live streaming to WhatsApp: ${fileName} (${detectedMime})`);
-
-                        // Re-wrap unified stream with firstChunk prepended
-                        const finalVideoSource = new PassThrough();
-                        finalVideoSource.write(firstChunk);
-                        streamRes.data.pipe(finalVideoSource);
-
-                        const cl = parseInt(streamRes.headers['content-length'] || '0');
-                        if (cl > 2 * 1024 * 1024 * 1024) {
-                            try { streamRes.data.destroy(); } catch(e){}
-                            await sendMediaSafely(sock, dynamicGroupJid, { text: `⚠️ *File Too Large (>2GB)*\n🎬 ${verifiedTitle}\n🔗 ${url}` });
-                            streamUploaded = true;
-                            break;
-                        }
-
-                        const totalMB = cl > 0 ? (cl / (1024 * 1024)).toFixed(1) : 'Unknown';
-                        let transferredBytes = firstChunk.length;
-                        let lastUpdate = 0;
-
-                        if (currentTask) {
-                            currentTask.progress = { percent: 0, transferredMB: '0.0', totalMB, status: 'uploading' };
-                        }
-
-                        streamRes.data.on('data', (chunk) => {
-                            transferredBytes += chunk.length;
-                            const now = Date.now();
-                            if (now - lastUpdate > 300) {
-                                lastUpdate = now;
-                                const percent = cl > 0 ? Math.min(99, Math.round((transferredBytes / cl) * 100)) : 0;
-                                const transferredMB = (transferredBytes / (1024 * 1024)).toFixed(1);
-                                if (currentTask) {
-                                    currentTask.progress = { percent, transferredMB, totalMB, status: 'uploading' };
+                        let finalVideoSource;
+                        if (supportsRange && totalSize > 6 * 1024 * 1024) {
+                            console.log(`[STREAM] ⚡ High-Speed 6x Parallel Range Stream: ${fileName} (${totalMB} MB)`);
+                            if (currentTask) currentTask.progress = { percent: 1, transferredMB: '0.1', totalMB, status: 'uploading' };
+                            const seg = createSegmentedRangeStream({
+                                finalVidUrl,
+                                streamHeaders,
+                                firstChunk,
+                                totalSize,
+                                concurrency: 6,
+                                chunkSize: 4 * 1024 * 1024,
+                                onProgress: (bytes, tot) => {
+                                    if (currentTask) {
+                                        currentTask.progress = {
+                                            percent: Math.min(99, Math.round((bytes / tot) * 100)),
+                                            transferredMB: (bytes / (1024 * 1024)).toFixed(1),
+                                            totalMB,
+                                            status: 'uploading'
+                                        };
+                                    }
                                 }
-                            }
-                        });
+                            });
+                            finalVideoSource = seg.stream;
+                            activeCleanup = seg.cleanup;
+                        } else {
+                            console.log(`[STREAM] 🚀 Live streaming to WhatsApp: ${fileName} (${detectedMime})`);
+                            finalVideoSource = new PassThrough({ highWaterMark: 2 * 1024 * 1024 });
+                            finalVideoSource.write(firstChunk);
+                            initRes.data.pipe(finalVideoSource);
+                            activeCleanup = () => { try { initRes.data.destroy(); } catch (_) {} };
 
-                        if (!cachedPosterThumbnail && finalPoster) {
-                            try {
-                                const pHeaders = { ...HEADERS };
-                                if (finalPoster.includes('tamilmv') || source === '1tamilmv') {
-                                    pHeaders['Referer'] = 'https://www.1tamilmv.rocks/';
-                                } else if (finalPoster.includes('cinesubz')) {
-                                    pHeaders['Referer'] = 'https://cinesubz.net/';
+                            let transferredBytes = firstChunk.length;
+                            let lastUpdate = 0;
+                            if (currentTask) currentTask.progress = { percent: 0, transferredMB: '0.0', totalMB, status: 'uploading' };
+                            initRes.data.on('data', (chunk) => {
+                                transferredBytes += chunk.length;
+                                const now = Date.now();
+                                if (now - lastUpdate > 300) {
+                                    lastUpdate = now;
+                                    const percent = totalSize > 0 ? Math.min(99, Math.round((transferredBytes / totalSize) * 100)) : 0;
+                                    if (currentTask) {
+                                        currentTask.progress = {
+                                            percent,
+                                            transferredMB: (transferredBytes / (1024 * 1024)).toFixed(1),
+                                            totalMB,
+                                            status: 'uploading'
+                                        };
+                                    }
                                 }
-                                const imgRes = await axios.get(finalPoster, { responseType: 'arraybuffer', timeout: 5000, headers: pHeaders });
-                                if (imgRes.data && imgRes.data.length > 500) {
-                                    cachedPosterThumbnail = await createDocumentThumbnail(Buffer.from(imgRes.data));
-                                }
-                            } catch (_) {}
+                            });
                         }
 
                         const docPayload = {
@@ -2881,7 +3288,7 @@ router.post('/api/send-movie', async (req, res) => {
 
                         await sendMediaSafely(sock, dynamicGroupJid, docPayload, 1800000);
 
-                        try { if (streamRes.data && typeof streamRes.data.destroy === 'function') streamRes.data.destroy(); } catch (err) {}
+                        if (activeCleanup) activeCleanup();
                         if (currentTask) {
                             currentTask.progress = { percent: 100, transferredMB: totalMB, totalMB, status: 'completed' };
                         }
@@ -2893,7 +3300,12 @@ router.post('/api/send-movie', async (req, res) => {
 
                     } catch (err) {
                         lastError = err;
+                        if (activeCleanup) try { activeCleanup(); } catch (_) {}
                         console.warn(`[STREAM] ⚠️ Attempt ${attempt} failed: ${err.message}`);
+                    } finally {
+                        for (const tf of tempFilesToClean) {
+                            try { if (fs.existsSync(tf)) await fs.promises.unlink(tf); } catch (_) {}
+                        }
                     }
                 }
 
