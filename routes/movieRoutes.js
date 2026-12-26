@@ -1,6 +1,7 @@
 const express = require('express');
 const axios = require('axios');
 const crypto = require('crypto');
+const vm = require('vm');
 const cheerio = require('cheerio');
 const qs = require('qs');
 const https = require('https');
@@ -552,7 +553,200 @@ async function getGeminiSummary(movieTitle) {
 // ════════════════════════════════════════════════════════
 // 🌐 1. CINESUBZ PURE NATIVE SCRAPER & DIRECT STREAM RESOLVER
 // ════════════════════════════════════════════════════════
-const KNOWN_CZ_SERVERS = ["01", "02", "03", "04", "05", "06", "07", "08", "09", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30", "45"];
+const KNOWN_CZ_SERVERS = ["06", "07", "05", "04", "03", "02", "01", "08", "09", "10", "45"];
+const CDN_DOMAINS = [
+    { domain: "zedacloud.xyz", name: "ZedaCloud CDN" },
+    { domain: "wodocloud.xyz", name: "WodoCloud CDN" },
+    { domain: "supercloud1.xyz", name: "SuperCloud CDN" }
+];
+
+function evpDecrypt(b64, pass) {
+    const raw = Buffer.from(b64, 'base64');
+    const salt = raw.slice(8, 16);
+    const ct = raw.slice(16);
+    let d = Buffer.alloc(0);
+    let p = Buffer.alloc(0);
+    while (d.length < 48) {
+        p = crypto.createHash('md5').update(Buffer.concat([p, Buffer.from(pass), salt])).digest();
+        d = Buffer.concat([d, p]);
+    }
+    const dc = crypto.createDecipheriv('aes-256-cbc', d.slice(0, 32), d.slice(32, 48));
+    return Buffer.concat([dc.update(ct), dc.final()]).toString('utf8');
+}
+
+function decodeProtoFields(buf) {
+    const map = {};
+    let i = 0;
+    while (i < buf.length) {
+        let t = 0, ts = 0;
+        while (i < buf.length) {
+            const b = buf[i++];
+            t |= (b & 127) << ts;
+            ts += 7;
+            if (!(b & 128)) break;
+        }
+        const w = t & 7, fn = t >>> 3;
+        if (w === 2) {
+            let l = 0, s = 0;
+            while (i < buf.length) {
+                const b = buf[i++];
+                l |= (b & 127) << s;
+                s += 7;
+                if (!(b & 128)) break;
+            }
+            map[fn] = buf.slice(i, i + l).toString('utf8');
+            i += l;
+        } else if (w === 0) {
+            while (i < buf.length && (buf[i++] & 128));
+        } else break;
+    }
+    return map;
+}
+
+const DEFAULT_ZT_MAPPINGS = [
+    { search: ['https://google.com/server11/1:/', 'https://google.com/server12/1:/', 'https://google.com/server13/1:/'], replace: 'https://drive3.csplayer2.space/server1/' },
+    { search: ['https://google.com/server21/1:/', 'https://google.com/server22/1:/', 'https://google.com/server23/1:/'], replace: 'https://drive3.csplayer2.space/server2/' },
+    { search: ['https://google.com/server3/1:/'], replace: 'https://drive3.csplayer2.space/server3/' },
+    { search: ['https://google.com/server4/1:/'], replace: 'https://drive3.csplayer2.space/server4/' },
+    { search: ['https://google.com/server5/1:/'], replace: 'https://drive3.csplayer2.space/server5/' },
+    { search: ['https://google.com/server6/'], replace: 'https://drive3.csplayer2.space/server6/' },
+    { search: ['https://google.com/server7/'], replace: 'https://drive3.csplayer2.space/server7/' },
+];
+
+function applyZtUrlMapping(linkHref, html) {
+    let mappings = DEFAULT_ZT_MAPPINGS;
+    try {
+        const mMap = html.match(/var\s+urlMappings\s*=\s*(\[[\s\S]*?\]);/);
+        if (mMap) {
+            const parsed = JSON.parse(mMap[1].replace(/(\{|,)\s*(search|replace)\s*:/g, '$1"$2":'));
+            if (Array.isArray(parsed) && parsed.length) mappings = parsed;
+        }
+    } catch (_) {}
+    for (const rule of mappings) {
+        for (const s of (rule.search || [])) {
+            if (linkHref.startsWith(s)) {
+                return rule.replace + linkHref.slice(s.length);
+            }
+        }
+    }
+    return linkHref;
+}
+
+async function resolveDrive3Url(mappedUrl, UA) {
+    const cleanMapped = mappedUrl.replace(/[?&](?:bot|code|ext)=[^&#]*/gi, '');
+    const u = new URL(cleanMapped);
+    const origin = u.origin;
+    const apiUrl = `${origin}/api/download-data${u.pathname}${u.search}`;
+    const rApi = await fetch(apiUrl, {
+        headers: { 'User-Agent': UA, 'Accept': 'application/json', 'Referer': origin + '/' },
+        signal: AbortSignal.timeout(20000)
+    });
+    const jApi = await rApi.json();
+    if (!jApi || !jApi.redirect) {
+        throw new Error(jApi?.error || 'drive3 download-data redirect not found');
+    }
+    const absUrl = new URL(jApi.redirect, origin).href;
+    const pageHtml = await (await fetch(absUrl, {
+        headers: { 'User-Agent': UA, 'Referer': origin + '/' },
+        signal: AbortSignal.timeout(20000)
+    })).text();
+
+    const big = [...pageHtml.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/gi)]
+        .map(m => m[1])
+        .find(s => s.length > 20000);
+    if (!big) throw new Error('drive3 decoder script not found');
+
+    const rotEnd = big.indexOf(',(function(){');
+    const rotSlice = big.slice(0, rotEnd);
+    const decName = rotSlice.match(/=\s*(_0x[0-9a-zA-Z]+)\s*;/)[1];
+    const arrName = rotSlice.match(/\(\s*(_0x[0-9a-zA-Z]+)\s*,\s*0x[0-9a-f]+\s*\)/)[1];
+    const fArr = big.match(new RegExp(`function ${arrName}\\(\\)[\\s\\S]*?return ${arrName}\\(\\);\\}`))[0];
+    const dStart = big.indexOf(`function ${decName}(`);
+    let depth = 0, dEnd = dStart;
+    for (let k = big.indexOf('{', dStart); k < big.length; k++) {
+        if (big[k] === '{') depth++;
+        else if (big[k] === '}' && --depth === 0) { dEnd = k + 1; break; }
+    }
+    const ctx = vm.createContext({});
+    vm.runInContext(fArr + '\n' + big.slice(dStart, dEnd) + '\n' + big.slice(big.indexOf('(function('), rotEnd) + ');', ctx);
+    const decoded = big.replace(/_0x[0-9a-f]+\((0x[0-9a-f]+)\)/g, (m, h) => {
+        try { return JSON.stringify(ctx[decName](parseInt(h, 16))); } catch { return m; }
+    });
+
+    const csPk = decoded.match(/csPk\s*=\s*["']([^"']+)["']/)[1];
+    const sig = '0.2500.' + crypto.createHmac('sha256', csPk).update('0.2500').digest('hex').slice(0, 20);
+    const tail = decoded.slice(decoded.indexOf('var csPk='));
+    const r2Payloads = [...tail.matchAll(/\{[^{}]*?(?:isR2Sign|isR2Pub)[^{}]*?\}/g)]
+        .map(m => m[0].match(/["'](0a[0-9a-f]{100,})["']/)?.[1])
+        .filter(Boolean);
+    const payloads = [...new Set(r2Payloads.length ? r2Payloads : [...decoded.matchAll(/0a[0-9a-f]{100,}/g)].map(m => m[0]))];
+    if (!payloads.length) throw new Error('drive3 payload not found');
+
+    let postRes = null, lastStatus = 0;
+    for (const hexPayload of payloads) {
+        const res = await fetch(absUrl, {
+            method: 'POST',
+            headers: {
+                'User-Agent': UA,
+                'Content-Type': 'application/octet-stream',
+                'X-CS-T': sig,
+                'Origin': origin,
+                'Referer': absUrl
+            },
+            body: Buffer.from(hexPayload, 'hex'),
+            signal: AbortSignal.timeout(20000)
+        });
+        lastStatus = res.status;
+        if (res.ok) {
+            const ct = String(res.headers.get('content-type') || '').toLowerCase();
+            if (!ct.includes('text/html')) {
+                postRes = res;
+                break;
+            }
+        }
+    }
+    if (!postRes) throw new Error(`drive3 POST failed (${lastStatus})`);
+
+    const ab = Buffer.from(await postRes.arrayBuffer());
+    const dBlk = decoded.slice(decoded.indexOf('function decrypt('), decoded.indexOf('var csPk='))
+        .replace(/(?:var|const|let)\s+_0x[0-9a-f]+\s*=\s*_0x[0-9a-f]+;/g, '')
+        .replace(/(?:var|const|let)\s+_0x[0-9a-f]+\s*=\s*_0x[0-9a-f]+,/g, 'var ');
+    const schemaSalted = dBlk.match(/U2FsdGVkX1[^"']+/)[0];
+    const keys = [...dBlk.matchAll(/decrypt\([^,]+,["']([^"']+)["']\)/g)].map(m => m[1]);
+    const schema = Buffer.from(evpDecrypt(schemaSalted, keys[0]), 'base64').toString('utf8');
+    const fieldMap = {};
+    for (const m of schema.matchAll(/string\s+(\w+)\s*=\s*(\d+)/g)) fieldMap[m[2]] = m[1];
+    const fnName = [...dBlk.matchAll(/function\s+([a-zA-Z0-9_$]+)\(/g)].pop()[1];
+
+    const vm2 = vm.createContext({
+        CryptoJS: { AES: { decrypt: (c, k) => ({ toString: () => evpDecrypt(c, k) }) }, enc: { Utf8: 'utf8' } },
+        protobuf: { parse: () => ({ root: { lookupType: () => ({ decode: b => b, toObject: b => { const p = decodeProtoFields(b), o = {}; for (const [num, name] of Object.entries(fieldMap)) o[name] = p[num] || ''; return o; } }) } }) },
+        atob: s => Buffer.from(s, 'base64').toString('binary'),
+        base64ToUtf8: s => Buffer.from(s, 'base64').toString('utf8'),
+        escape: global.escape,
+        __IN: ab
+    });
+    vm.runInContext(dBlk + `\nvar __OUT = ${fnName}(__IN);`, vm2);
+    const finalUrl = vm2.__OUT;
+    if (!finalUrl || !/^https?:\/\//i.test(finalUrl)) {
+        throw new Error('drive3 decoded URL invalid');
+    }
+
+    let fileSize = 0;
+    try {
+        const head = await fetch(finalUrl, { method: 'HEAD', headers: { 'User-Agent': UA }, signal: AbortSignal.timeout(8000) });
+        fileSize = parseInt(head.headers.get('content-length') || '0', 10) || 0;
+    } catch (_) {}
+
+    const rawName = decodeURIComponent(path.basename(u.pathname));
+    return {
+        url: finalUrl,
+        size: fileSize,
+        server: 'drive3',
+        cdnName: 'CineSubz R2 CDN',
+        filename: rawName || 'movie.mp4'
+    };
+}
 
 function cleanCineTitle(str) {
     if (!str) return 'Untitled';
@@ -742,37 +936,42 @@ async function scrapeCineSubzDetails(pageUrl) {
     };
 }
 
-async function resolveDirectVideo(ztUrl) {
-    if (ztUrl.match(/\.(mp4|mkv)(\?|$)/i) && !ztUrl.includes('google.com/server') && !ztUrl.includes('cinesubz.net/api-')) {
+async function resolveDirectVideo(ztUrl, options = {}) {
+    if (ztUrl.match(/\.(mp4|mkv)(\?|$)/i) && !ztUrl.includes('google.com/server') && !ztUrl.includes('cinesubz.net/api-') && !ztUrl.includes('csplayer')) {
         return { url: ztUrl, size: 0, server: 'direct', filename: path.basename(ztUrl.split('?')[0]) };
     }
 
-    const res = await axios.get(ztUrl, {
-        headers: { ...HEADERS, 'Referer': 'https://cinesubz.net/' },
-        timeout: 20000
-    });
-    const $ = cheerio.load(res.data);
-    const linkHref = $('#link').attr('href') || $('a#link').attr('href') || $('a[href*="server"]').attr('href');
-    const prevLnk = $('a.prev-lnk').attr('href');
+    const cachedRes = resolvedUrlCache.get(ztUrl);
+    if (cachedRes && cachedRes.expiresAt > Date.now()) {
+        return cachedRes.data;
+    }
 
+    const UA = HEADERS['User-Agent'];
+    const pageUrl = options.pageUrl || '';
+    const targetQuality = String(options.quality || '').toLowerCase();
+
+    let html = '';
+    let linkHref = '';
+    let prevLnk = '';
+    try {
+        const res = await axios.get(ztUrl, {
+            headers: { ...HEADERS, 'Referer': 'https://cinesubz.net/' },
+            timeout: 20000
+        });
+        html = typeof res.data === 'string' ? res.data : '';
+        const $ = cheerio.load(html);
+        linkHref = $('#link').attr('href') || $('a#link').attr('href') || $('a[href*="server"]').attr('href') || '';
+        prevLnk = $('a.prev-lnk').attr('href') || '';
+    } catch (_) {}
+
+    const effectivePageUrl = pageUrl || (prevLnk && (prevLnk.includes('/movies/') || prevLnk.includes('/episodes/')) ? prevLnk : '');
     let cz2Promise = null;
-    if (prevLnk && (prevLnk.includes('/movies/') || prevLnk.includes('/episodes/'))) {
-        cz2Promise = axios.get(`${CZ2_API}/dl-links?url=${encodeURIComponent(prevLnk)}`, { timeout: 12000, headers: HEADERS }).catch(() => null);
+    if (effectivePageUrl) {
+        cz2Promise = axios.get(`${CZ2_API}/dl-links?url=${encodeURIComponent(effectivePageUrl)}`, { timeout: 15000, headers: HEADERS }).catch(() => null);
     }
 
-    if (!linkHref) {
-        if (cz2Promise) {
-            const cz2Res = await cz2Promise;
-            const links = cz2Res?.data?.downloadLinks || [];
-            if (links.length > 0 && links[0].direct_mp4_url) {
-                return { url: links[0].direct_mp4_url, size: 0, server: 'cz2', filename: path.basename(links[0].direct_mp4_url.split('?')[0]) };
-            }
-        }
-        throw new Error("Download Redirect Link එක සොයා ගැනීමට නොහැකි විය.");
-    }
-
-    const m = linkHref.match(new RegExp('server(\\d+)/.*?([^/]+\\.(?:mp4|mkv))', 'i'));
-    if (!m) {
+    // 1. FASTEST: Multi-CDN probe (zedacloud.xyz primary, then wodocloud.xyz, then supercloud1.xyz)
+    if (linkHref) {
         if (linkHref.includes('pixeldrain.com/u/')) {
             const pdUrl = linkHref.replace('pixeldrain.com/u/', 'pixeldrain.com/api/file/');
             return { url: pdUrl, size: 0, server: 'pixeldrain', filename: path.basename(pdUrl.split('?')[0]) };
@@ -781,94 +980,118 @@ async function resolveDirectVideo(ztUrl) {
         if (gdId) {
             return { url: `https://drive.usercontent.google.com/download?id=${gdId}&export=download&authuser=0`, size: 0, server: 'gdrive', filename: 'video.mp4' };
         }
+
+        const m = linkHref.match(new RegExp('server(\\d+)/.*?([^/]+\\.(?:mp4|mkv))', 'i'));
+        if (m) {
+            const serverRaw = m[1];
+            const rawFilename = decodeURIComponent(m[2]);
+            const encodedFilename = encodeURIComponent(rawFilename);
+
+            let primaryServer = serverRaw.padStart(2, '0');
+            if (serverRaw === "11" || serverRaw === "12" || serverRaw === "13" || serverRaw === "1") primaryServer = "01";
+            else if (serverRaw === "21" || serverRaw === "22" || serverRaw === "23" || serverRaw === "2") primaryServer = "02";
+            else if (serverRaw === "4") primaryServer = "45";
+
+            const probeUrl = async (candidateUrl, s, cdnName) => {
+                try {
+                    const probe = await axios.get(candidateUrl, {
+                        headers: { ...HEADERS, 'Referer': 'https://cinesubz.net/', 'Range': 'bytes=0-100' },
+                        responseType: 'stream',
+                        timeout: 4000,
+                        httpsAgent
+                    });
+                    const status = probe.status;
+                    const ct = probe.headers['content-type'] || '';
+                    const cr = probe.headers['content-range'] || '';
+                    const cl = probe.headers['content-length'] || '0';
+                    try { if (probe.data && typeof probe.data.destroy === 'function') probe.data.destroy(); } catch (_) {}
+                    if (status === 200 || status === 206) {
+                        if (ct.includes('video') || ct.includes('octet-stream') || ct.includes('matroska') || cr.includes('/') || parseInt(cl, 10) > 1000000) {
+                            return { url: candidateUrl, size: parseInt(cl, 10), server: s, cdnName, filename: rawFilename };
+                        }
+                    }
+                } catch (_) {}
+                return null;
+            };
+
+            const probeServerAcrossCdns = async (s, cdnList = CDN_DOMAINS) => {
+                for (const cdn of cdnList) {
+                    const candidates = [
+                        `https://cs${s}.${cdn.domain}/${encodedFilename}?play=true`,
+                        `https://cs${s}.${cdn.domain}/${encodeURI(rawFilename)}?play=true`
+                    ];
+                    const hits = await Promise.all(candidates.map(u => probeUrl(u, s, cdn.name)));
+                    const hit = hits.find(Boolean);
+                    if (hit) return hit;
+                }
+                return null;
+            };
+
+            // Try primaryServer on ZedaCloud -> WodoCloud -> SuperCloud first
+            const primaryHit = await probeServerAcrossCdns(primaryServer);
+            if (primaryHit) {
+                resolvedUrlCache.set(ztUrl, { data: primaryHit, expiresAt: Date.now() + 30 * 60 * 1000 });
+                return primaryHit;
+            }
+
+            // Try remaining servers in parallel batches on ZedaCloud first, then WodoCloud/SuperCloud
+            const otherServers = KNOWN_CZ_SERVERS.filter(s => s !== primaryServer);
+            for (const cdn of CDN_DOMAINS) {
+                const results = await Promise.all(otherServers.map(s => probeServerAcrossCdns(s, [cdn])));
+                const found = results.find(Boolean);
+                if (found) {
+                    resolvedUrlCache.set(ztUrl, { data: found, expiresAt: Date.now() + 30 * 60 * 1000 });
+                    return found;
+                }
+            }
+        }
+    }
+
+    // 2. Fallback: CineSubz backup API (returns exact live zedacloud.xyz direct_mp4_url per quality)
+    if (cz2Promise) {
+        try {
+            const cz2Res = await cz2Promise;
+            const links = Array.isArray(cz2Res?.data?.downloadLinks) ? cz2Res.data.downloadLinks : [];
+            const validLinks = links.filter(l => l && (l.direct_mp4_url || l.url || l.link));
+            if (validLinks.length > 0) {
+                let picked = null;
+                if (targetQuality) {
+                    picked = validLinks.find(l => String(l.quality || '').toLowerCase().includes(targetQuality))
+                          || validLinks.find(l => String(l.meta || '').toLowerCase().includes(targetQuality));
+                }
+                if (!picked) picked = validLinks[0];
+                const u = picked.direct_mp4_url || picked.url || picked.link;
+                if (u && /^https?:\/\//i.test(u)) {
+                    const hit = { url: u, size: 0, server: String(picked.server || 'cz2'), cdnName: 'ZedaCloud CDN', filename: path.basename(u.split('?')[0]) || 'movie.mp4' };
+                    resolvedUrlCache.set(ztUrl, { data: hit, expiresAt: Date.now() + 30 * 60 * 1000 });
+                    return hit;
+                }
+            }
+        } catch (err) {
+            console.warn('[CineSubz API fallback] failed:', err.message);
+        }
+    }
+
+    // 3. Fallback: try drive3.csplayer2.space R2 CDN decoder
+    if (linkHref && html) {
+        const mappedUrl = applyZtUrlMapping(linkHref, html);
+        if (mappedUrl.includes('csplayer') || mappedUrl.includes('drive')) {
+            try {
+                const r2Hit = await resolveDrive3Url(mappedUrl, UA);
+                if (r2Hit?.url) {
+                    resolvedUrlCache.set(ztUrl, { data: r2Hit, expiresAt: Date.now() + 30 * 60 * 1000 });
+                    return r2Hit;
+                }
+            } catch (err) {
+                console.warn('[CineSubz drive3] fallback failed:', err.message);
+            }
+        }
         if (linkHref.startsWith('http') && !linkHref.includes('google.com')) {
             return { url: linkHref, size: 0, server: 'direct', filename: path.basename(linkHref.split('?')[0]) };
         }
-        if (cz2Promise) {
-            const cz2Res = await cz2Promise;
-            const links = cz2Res?.data?.downloadLinks || [];
-            if (links.length > 0 && links[0].direct_mp4_url) {
-                return { url: links[0].direct_mp4_url, size: 0, server: 'cz2', filename: path.basename(links[0].direct_mp4_url.split('?')[0]) };
-            }
-        }
-        throw new Error("Direct Download Link එක parse කරගත නොහැකි විය: " + linkHref);
     }
 
-    const serverRaw = m[1];
-    const rawFilename = decodeURIComponent(m[2]);
-    const encodedFilename = encodeURIComponent(rawFilename);
-
-    let primaryServer = serverRaw.padStart(2, '0');
-    if (serverRaw === "11" || serverRaw === "12" || serverRaw === "13" || serverRaw === "1") primaryServer = "01";
-    else if (serverRaw === "21" || serverRaw === "22" || serverRaw === "23" || serverRaw === "2") primaryServer = "02";
-    else if (serverRaw === "4") primaryServer = "45";
-
-    const cachedRes = resolvedUrlCache.get(ztUrl);
-    if (cachedRes && cachedRes.expiresAt > Date.now()) {
-        return cachedRes.data;
-    }
-
-    const probeServer = async (s) => {
-        const urlsToTry = [
-            `https://cs${s}.wodocloud.xyz/${encodedFilename}?play=true`,
-            `https://cs${s}.wodocloud.xyz/${encodeURI(rawFilename)}?play=true`
-        ];
-        const urlChecks = urlsToTry.map(async (candidateUrl) => {
-            try {
-                const probe = await axios.get(candidateUrl, {
-                    headers: { ...HEADERS, 'Referer': 'https://cinesubz.net/', 'Range': 'bytes=0-100' },
-                    responseType: 'stream',
-                    timeout: 3200,
-                    httpsAgent
-                });
-                const status = probe.status;
-                const ct = probe.headers['content-type'] || '';
-                const cr = probe.headers['content-range'] || '';
-                const cl = probe.headers['content-length'] || '0';
-                try { if (probe.data && typeof probe.data.destroy === 'function') probe.data.destroy(); } catch (_) {}
-                if (status === 200 || status === 206) {
-                    if (ct.includes('video') || ct.includes('octet-stream') || ct.includes('matroska') || cr.includes('/') || parseInt(cl, 10) > 1000000) {
-                        return { url: candidateUrl, size: parseInt(cl, 10), server: s, filename: rawFilename };
-                    }
-                }
-            } catch (_) {}
-            return null;
-        });
-        const hits = await Promise.all(urlChecks);
-        return hits.find(Boolean) || null;
-    };
-
-    // Fast path: check primaryServer first, then remaining servers in parallel batches of 12
-    const primaryHit = await probeServer(primaryServer);
-    if (primaryHit) {
-        resolvedUrlCache.set(ztUrl, { data: primaryHit, expiresAt: Date.now() + 30 * 60 * 1000 });
-        return primaryHit;
-    }
-
-    const otherServers = KNOWN_CZ_SERVERS.filter(s => s !== primaryServer);
-    for (let i = 0; i < otherServers.length; i += 12) {
-        const batch = otherServers.slice(i, i + 12);
-        const results = await Promise.all(batch.map(probeServer));
-        const found = results.find(r => r !== null);
-        if (found) {
-            resolvedUrlCache.set(ztUrl, { data: found, expiresAt: Date.now() + 30 * 60 * 1000 });
-            return found;
-        }
-    }
-
-    // Secondary fallback: CZ2 dl-links API
-    if (cz2Promise) {
-        const cz2Res = await cz2Promise;
-        const links = cz2Res?.data?.downloadLinks || [];
-        for (const item of links) {
-            let u = item.direct_mp4_url || item.url || item.link;
-            if (u && typeof u === 'string' && u.startsWith('http')) {
-                return { url: u, size: 0, server: 'cz2', filename: rawFilename };
-            }
-        }
-    }
-
-    throw new Error("Direct Video Stream එක සොයා ගැනීමට නොහැකි විය.");
+    throw new Error("Direct High-Speed CDN Servers (ZedaCloud/WodoCloud/SuperCloud) වෙතින් Video Stream එක සොයා ගැනීමට නොහැකි විය.");
 }
 
 // ════════════════════════════════════════════════════════
@@ -2362,7 +2585,7 @@ async function fetchPosterAndThumb(finalPoster, source) {
     return { posterBuffer: null, thumbBuffer: null };
 }
 
-async function resolveVideoSourceUrl({ url, source, cleanQuality }) {
+async function resolveVideoSourceUrl({ url, source, cleanQuality, pageUrl = '' }) {
     const cacheKey = `${source || ''}:${url}:${cleanQuality || ''}`;
     const cached = resolvedUrlCache.get(cacheKey);
     if (cached && cached.expiresAt > Date.now()) {
@@ -2371,6 +2594,7 @@ async function resolveVideoSourceUrl({ url, source, cleanQuality }) {
 
     let finalVidUrl = url;
     let extraStreamHeaders = {};
+    let resolvedPageUrl = pageUrl || '';
 
     if (finalVidUrl.startsWith('moviebox://')) {
         try {
@@ -2400,9 +2624,10 @@ async function resolveVideoSourceUrl({ url, source, cleanQuality }) {
     }
 
     // 1. CINESUBZ PURE NATIVE RESOLUTION
-    if (source === 'cinesubz' || finalVidUrl.includes('cinesubz.net') || finalVidUrl.includes('zt-links') || finalVidUrl.includes('wodocloud') || finalVidUrl.includes('supercloud') || finalVidUrl.includes('/server') || finalVidUrl.includes('/api-')) {
+    if (source === 'cinesubz' || finalVidUrl.includes('cinesubz.net') || finalVidUrl.includes('zt-links') || finalVidUrl.includes('zedacloud') || finalVidUrl.includes('wodocloud') || finalVidUrl.includes('supercloud') || finalVidUrl.includes('csplayer') || finalVidUrl.includes('/server') || finalVidUrl.includes('/api-')) {
         try {
             if (finalVidUrl.includes('cinesubz.net/episodes/')) {
+                resolvedPageUrl = finalVidUrl;
                 console.log(`[STREAM CZ] Scraping episode detail page: ${finalVidUrl}`);
                 try {
                     const epDetails = await scrapeCineSubzDetails(finalVidUrl);
@@ -2434,8 +2659,8 @@ async function resolveVideoSourceUrl({ url, source, cleanQuality }) {
                     if (zt) finalVidUrl = zt;
                 }
             }
-            if (finalVidUrl.includes('zt-links') || finalVidUrl.includes('/server') || finalVidUrl.includes('cinesubz.net/api-') || finalVidUrl.includes('cinesubz.net/movies/') || finalVidUrl.includes('/download/')) {
-                const resolved = await resolveDirectVideo(finalVidUrl);
+            if (finalVidUrl.includes('zt-links') || finalVidUrl.includes('/server') || finalVidUrl.includes('cinesubz.net/api-') || finalVidUrl.includes('cinesubz.net/movies/') || finalVidUrl.includes('/download/') || finalVidUrl.includes('csplayer')) {
+                const resolved = await resolveDirectVideo(finalVidUrl, { pageUrl: resolvedPageUrl, quality: cleanQuality });
                 if (resolved?.url) {
                     finalVidUrl = resolved.url;
                     if (resolved.headers) extraStreamHeaders = { ...extraStreamHeaders, ...resolved.headers };
@@ -2852,7 +3077,7 @@ router.post('/api/send-movie', async (req, res) => {
     const payload = decryptPayload(req.body) || {};
     const { 
         title, url, quality, userNum, userName, reqNum, reqName, img, botNumber, groupJid, batchIndex, batchTotal,
-        year, genres, imdb, runtime, source, admin_id 
+        year, genres, imdb, runtime, source, admin_id, pageUrl 
     } = payload;
 
     const cleanTitle = sanitizeText(title, 1000);
@@ -2987,7 +3212,7 @@ router.post('/api/send-movie', async (req, res) => {
 
             // ⚡ PARALLEL STAGE 1: Start Socket, Video URL Resolution, AI Summary & Poster Download ALL AT ONCE!
             const sockPromise = getReadySocket(dynamicBotNumber, 15000);
-            const urlPromise = resolveVideoSourceUrl({ url, source, cleanQuality }).catch(err => ({ _err: err }));
+            const urlPromise = resolveVideoSourceUrl({ url, source, cleanQuality, pageUrl: pageUrl || '' }).catch(err => ({ _err: err }));
             const summaryPromise = shouldSendDetailsCard
                 ? Promise.race([getGeminiSummary(verifiedTitle), new Promise(r => setTimeout(() => r(''), 8000))]).catch(() => '')
                 : Promise.resolve('');
@@ -3074,7 +3299,7 @@ router.post('/api/send-movie', async (req, res) => {
 
                         let resolvedData = (attempt === 1 && resolvedInit && !resolvedInit._err)
                             ? resolvedInit
-                            : await resolveVideoSourceUrl({ url, source, cleanQuality });
+                            : await resolveVideoSourceUrl({ url, source, cleanQuality, pageUrl: pageUrl || '' });
 
                         const finalVidUrl = resolvedData.finalVidUrl;
                         const extraStreamHeaders = resolvedData.extraStreamHeaders || {};
