@@ -1,4 +1,4 @@
-﻿/*  ⟡ ꜱ ᴀ ᴅ ᴇ ᴡ - ᴍ ɪ ɴ ɪ ⟡  - MULTI SESSION SUPPORT
+/*  ⟡ ꜱ ᴀ ᴅ ᴇ ᴡ - ᴍ ɪ ɴ ɪ ⟡  - MULTI SESSION SUPPORT
   DEVELOPED BY🔮 ⟡ ꜱ ᴀ ᴅ ᴇ ᴡ - ᴍ ɪ ɴ ɪ ⟡ 🔮
   FULLY ENC AND PRIVET SOURCE CODE    
   Code Ussai #akak - Thawa #akada balanne                                                                                                      
@@ -58,7 +58,7 @@ axios.defaults.httpsAgent = globalHttpsAgent;
 // retry-counter entries ගොඩක් accumulate වෙලා තිබ්බා. Message retry behavio
 // එකට (speed/reliability) බලපෑමක් නෑ — Baileys duplicate-retry ගණන් කරන්නේ
 // කෙටි කාලයක් ඇතුළත, 15min window එකකින්වත් ඒක ඇතුළත් වෙනවා.
-const msgRetryCounterCache = new NodeCache({ stdTTL: 900, maxKeys: 1000, useClones: false });
+// msgRetryCounterCache is now created per-bot inside EmpirePair to prevent ECACHEFULL across sessions
 const userDevicesCache = new NodeCache({ stdTTL: 300, maxKeys: 1000, useClones: false });
 const {
     createBoundedKeyCache,
@@ -340,10 +340,10 @@ async function processSyncQueue() {
         } catch (e) {
             console.error(`Queued session sync failed for ${number}:`, e.message);
         }
-
+        
         // 🔥 HEAP OOM FIX: RAM එක ක්ලියර් කිරීම
-
-
+        
+        
         // 🔥 FIX: 500 → 5000 (තත්පර 5ක් අතර වෙලාව)
         await delay(3000); 
     }
@@ -450,28 +450,6 @@ setInterval(() => {
 // This console interceptor rate-limits libsignal stack spam and
 // triggers targeted per-bot session purge ONLY if needed.
 // ═══════════════════════════════════════════════════════════════
-const _origConsoleLog = console.log.bind(console);
-const _origConsoleError = console.error.bind(console);
-const _fallbackHealCooldown = new Map();
-const _badMacLogThrottle = new Map();
-let _healQueue = [];
-let _healQueueRunning = false;
-
-async function _processHealQueue() {
-    if (_healQueueRunning) return;
-    _healQueueRunning = true;
-    while (_healQueue.length) {
-        const contactNum = _healQueue.shift();
-        try {
-            await _healBadMacForContact(contactNum);
-        } catch (e) {
-            _origConsoleError(`Heal error for ${contactNum}:`, e.message);
-        }
-        await delay(250);
-    }
-    _healQueueRunning = false;
-}
-
 async function purgeFilesFromMongoBackup(number, filenamesToRemove) {
     if (!filenamesToRemove || !filenamesToRemove.length) return;
     try {
@@ -498,131 +476,20 @@ async function purgeFilesFromMongoBackup(number, filenamesToRemove) {
             { number: sanitizedNumber },
             { sessionFiles: compressed, sessionFilesUpdatedAt: new Date() }
         );
-        _origConsoleLog(`🧹 Purged ${removed} corrupted key files from Mongo backup for ${sanitizedNumber}`);
+        console.log(`🧹 Purged ${removed} corrupted key files from Mongo backup for ${sanitizedNumber}`);
     } catch (error) {
-        _origConsoleError(`Failed to purge corrupted files from Mongo backup for ${number}:`, error.message);
+        console.error(`Failed to purge corrupted files from Mongo backup for ${number}:`, error.message);
     }
 }
-
-function _extractBadMacContact(args) {
-    const text = args.map(a => {
-        try {
-            if (a instanceof Error || (a && a.stack)) return String(a.stack);
-            return String(a);
-        } catch (_) { return ''; }
-    }).join(' ');
-
-    if (
-        !text.includes('Bad MAC') && !text.includes('bad mac') &&
-        !text.includes('MessageCounterError') && !text.includes('Key used already') &&
-        !text.includes('Failed to decrypt message with any known session') &&
-        !text.includes('No matching sessions')
-    ) {
-        return { isBadMac: false, contactNum: null, text };
-    }
-
-    let contactNum = null;
-    const stackMatch = text.match(/(?:at (?:async )?|[\[\( ])(\d{10,18})(?:_\d+\.\d+|:\d+)/);
-    if (stackMatch) {
-        contactNum = stackMatch[1];
-    } else {
-        const idMatchAny = text.match(/(\d{10,18})(?:@s\.whatsapp\.net|@g\.us|@lid|[:_]|_\d+\.\d+)/);
-        if (idMatchAny) contactNum = idMatchAny[1];
-    }
-    return { isBadMac: true, contactNum, text };
-}
-
-function _scheduleFallbackHeal(contactNum) {
-    if (!contactNum) return;
-    if (wasHealedRecentlyByRepo(contactNum, 5000)) return;
-    const now = Date.now();
-    const prev = _fallbackHealCooldown.get(contactNum) || 0;
-    if (now - prev < 15000) return;
-    _fallbackHealCooldown.set(contactNum, now);
-    if (_fallbackHealCooldown.size > 1000) {
-        for (const [k, ts] of _fallbackHealCooldown.entries()) {
-            if (now - ts > 60000) _fallbackHealCooldown.delete(k);
-        }
-    }
-    if (!_healQueue.includes(contactNum)) _healQueue.push(contactNum);
-    _processHealQueue();
-}
-
-async function _healBadMacForContact(contactNum) {
-    if (!contactNum) return;
-    try {
-        const AuthModel = Auth || mongoose.models.BaileysAuthState;
-        const targetBots = [];
-
-        // Target ONLY sockets that actually hold this contact in their Signal keyCache or own LID
-        for (const [botId, sData] of activeSockets.entries()) {
-            const sock = sData?.socket || sData;
-            const botLidUser = sock?.user?.lid ? String(sock.user.lid).split('@')[0].split(':')[0] : '';
-            let cacheCleared = 0;
-            if (sock?._keyCache?.deleteBySubstring) {
-                cacheCleared = sock._keyCache.deleteBySubstring(contactNum);
-            }
-            if (cacheCleared > 0 || botLidUser === contactNum) {
-                targetBots.push(botId);
-            }
-        }
-
-        if (targetBots.length === 0) return;
-
-        // Purge ONLY 1:1 session-* keys (never sender-key or creds) for the affected bot(s)
-        const res = await AuthModel.deleteMany({
-            sessionId: { $in: targetBots },
-            key: new RegExp('^session-.*' + contactNum)
-        });
-        if (res && res.deletedCount > 0) {
-            _origConsoleLog(`🛡️ [AUTO-HEAL-FALLBACK] Purged ${res.deletedCount} session key(s) for ${contactNum} on bot(s) [${targetBots.join(',')}] (Cache + DB).`);
-        }
-    } catch (e) {
-        _origConsoleError(`[AUTO-HEAL] Error purging keys for ${contactNum}:`, e.message);
-    }
-}
-
-console.log = function(...args) {
-    _origConsoleLog(...args);
-};
-
-console.error = function(...args) {
-    const { isBadMac, contactNum, text } = _extractBadMacContact(args);
-    if (isBadMac) {
-        if (contactNum) {
-            _scheduleFallbackHeal(contactNum);
-            const now = Date.now();
-            const lastLog = _badMacLogThrottle.get(contactNum) || 0;
-            if (now - lastLog > 30000) {
-                _badMacLogThrottle.set(contactNum, now);
-                _origConsoleError(`🛡️ [Signal Retry] Bad MAC detected for ${contactNum} — auto-recovery triggered (spam suppressed).`);
-            }
-            if (_badMacLogThrottle.size > 500) {
-                for (const [k, ts] of _badMacLogThrottle.entries()) {
-                    if (now - ts > 120000) _badMacLogThrottle.delete(k);
-                }
-            }
-        }
-        return;
-    }
-    if (text && text.includes('at SessionCipher.doDecryptWhisperMessage')) return;
-    _origConsoleError(...args);
-};
 
 process.on('uncaughtException', (err) => {
     const s = String(err?.message || err || '');
-    if (s.includes('Bad MAC') || s.includes('decrypt')) {
-        const { contactNum } = _extractBadMacContact([s, err?.stack || '']);
-        if (contactNum) _scheduleFallbackHeal(contactNum);
-        return;
-    }
-    _origConsoleError('⚠️ Uncaught:', s.slice(0, 300));
+    console.error('⚠️ Uncaught:', s.slice(0, 300));
 });
 
 process.on('unhandledRejection', (reason) => {
     const s = String(reason?.message || reason || '');
-    if (s.includes('Bad MAC') || s.includes('decrypt')) return;
-    _origConsoleError('⚠️ Unhandled Rejection:', s.slice(0, 300));
+    console.error('⚠️ Unhandled Rejection:', s.slice(0, 300));
 });
 connectMongoDB();
 
@@ -698,7 +565,7 @@ async function cleanupInactiveSessions() {
         let cleanedCount = 0;
 
         for (const {
-                numbe
+                number
             }
             of sessions) {
             const sanitizedNumber = number.replace(/[^0-9]/g, '');
@@ -976,7 +843,7 @@ const fetchJson = async (url, options) => {
         })
         return res.data
     } catch (err) {
-        return er
+        return err
     }
 }
 
@@ -991,20 +858,6 @@ const runtime = (seconds) => {
         var mDisplay = m > 0 ? m + (m == 1 ? ' minute, ' : ' minutes, ') : ''
         var sDisplay = s > 0 ? s + (s == 1 ? ' second' : ' seconds') : ''
         return dDisplay + hDisplay + mDisplay + sDisplay;
-}
-
-async function setupMessageHandlers(socket) {
-    socket.ev.on('messages.upsert', async ({ messages }) => {
-        const msg = messages[0];
-        if (!msg.message || msg.key.remoteJid === 'status@broadcast' || msg.key.remoteJid === config.NEWSLETTER_JID) return;
-
-        const senderNumber = msg.key.participant ? msg.key.participant.split('@')[0] : msg.key.remoteJid.split('@')[0];
-        const botNumber = jidNormalizedUser(socket.user.id).split('@')[0];
-        const isReact = msg.message.reactionMessage;
-
-        const sanitizedNumber = botNumber.replace(/[^0-9]/g, '');
-        const sessionConfig = activeSockets.get(sanitizedNumber)?.config || config;
-    });
 }
 
 // 🔁 Bounded reconnect helper — පරණ `while (!started)` infinite loop එක මෙතනින් අයින් කළා.
@@ -1054,6 +907,7 @@ function setupAutoRestart(socket, number) {
             global.reconnectAttempts[id] = 0;
             upstreamFailureCounts.delete(id); // ✅ සාර්ථකව open වුණාම 500 ගාණත් reset
             if (global.loggedOutCount) delete global.loggedOutCount[id];
+            if (global.forbidden403Count) delete global.forbidden403Count[id];
             return;
         }
 
@@ -1072,9 +926,18 @@ function setupAutoRestart(socket, number) {
             const statusCode = lastDisconnect?.error?.output?.statusCode;
             console.warn(`[${id}] Connection closed | code:`, statusCode);
 
-            // ⚠️ 403 (Forbidden / Rate-limit) -> Session delete නොකර 30s ඉඳලා reconnect වෙනවා
+            // ⚠️ 403 (Forbidden / Rate-limit) -> 3x consecutive 403s වලින් පස්සේ dead session එක මකනවා
             if (statusCode === 403) {
-                console.warn(`⚠️ [${id}] Temporary 403 received. Waiting 30s before reconnect (session preserved)...`);
+                global.forbidden403Count = global.forbidden403Count || {};
+                global.forbidden403Count[id] = (global.forbidden403Count[id] || 0) + 1;
+                if (global.forbidden403Count[id] >= 3) {
+                    console.log(`❌ [${id}] 3 consecutive 403 errors received. Stopping reconnect and deleting dead session...`);
+                    await destroySocket(id, socket);
+                    await deleteSession(id);
+                    delete global.forbidden403Count[id];
+                    return;
+                }
+                console.warn(`⚠️ [${id}] Temporary 403 received (attempt ${global.forbidden403Count[id]}/3). Waiting 30s before reconnect (session preserved)...`);
                 await destroySocket(id, socket);
                 await delay(30000);
                 const mockRes = { headersSent: true, send() {}, status() { return this; } };
@@ -1169,7 +1032,7 @@ function setupAutoRestart(socket, number) {
     });
 }
         // 🔥 අලුත් FIX එක: රීකනෙක්ට් වෙන්න කලින් Local තියෙන අලුත්ම Keys ටික DB එකට යවනවා
-
+  
 
 // 🔥 Socket Cleanup - ආරක්ෂිතව Socket මකා දැමීම 🔥
 function cleanupSocketResources(socket) {
@@ -1231,7 +1094,7 @@ async function saveSession(number, creds) {
         }
         console.log(`Saved session for ${sanitizedNumber} to MongoDB, local storage, and numbers.json`);
     } catch (error) {
-        console.error(`Failed to save session for ${number}:`, error);
+        console.error(`Failed to save session for ${sanitizedNumber}:`, error);
     }
 }
 
@@ -1539,7 +1402,6 @@ const createSerial = (size) => {
     return crypto.randomBytes(size).toString('hex').slice(0, size);
 }
 // 🔄 AUTOMATIC MIGRATION ENGINE (පරණ Session Logout වීම් නැවැත්වීමට)
-
 async function EmpirePair(number, res) {
     console.log(`Initiating pairing/reconnect for ${number}`);
     const sanitizedNumber = number.replace(/[^0-9]/g, '');
@@ -1550,15 +1412,19 @@ async function EmpirePair(number, res) {
         activeSockets.delete(sanitizedNumber);
     }
 
+    const { state, saveCreds } = await useMongoDBAuthState(sanitizedNumber);
+    const version = await getBaileysVersionCached();
 
-// පරණ Folder Restore කෑලි මොකුත් ඕනේ නෑ දැන්!
-    const { state, saveCreds } = await useMongoDBAuthState(sanitizedNumber); // 👈 අලුත් ක්‍රමය
-    const version = await getBaileysVersionCached(); // ⚡ TTL-cached — reconnect එකකදී අමතර upstream call එකක් නෑ
-
-      try {
-            const keyCache = createBoundedKeyCache(500, 10 * 60 * 1000);
-            const botLogger = createBotLogger(sanitizedNumber);
-            const socket = makeWASocket({
+    try {
+        const keyCache = createBoundedKeyCache(500, 10 * 60 * 1000);
+        const botLogger = createBotLogger(sanitizedNumber);
+        const msgRetryCounterCache = new NodeCache({
+            stdTTL: 300,
+            checkperiod: 60,
+            useClones: false,
+            maxKeys: -1
+        });
+        const socket = makeWASocket({
             version,
             auth: {
                 creds: state.creds,
@@ -1575,23 +1441,23 @@ async function EmpirePair(number, res) {
                 AuthModel: Auth,
                 jidDecode
             }),
-            browser: Browsers.ubuntu('Chrome'),
+              browser: Browsers.ubuntu('Chrome'),
+ // One-View + Pair Code + Channel ටෙස්ට් කරන්න (අවුල් ගියොත් Browsers.ubuntu('Chrome') දාන්න)
             printQRInTerminal: false,
             syncFullHistory: false,
             markOnlineOnConnect: false,
             msgRetryCounterCache,
             userDevicesCache,
             generateHighQualityLinkPreview: false,
-            keepAliveIntervalMs: 25000, // 👈 428 & Disconnect වැළැක්වීමට 25000
-            connectTimeoutMs: 120000, // ⚡ 16GB VPS — පරණ 60s එක ප්‍රමාණවත් නෑ
-            defaultQueryTimeoutMs: 180000, // ⚡ Media Upload & Heavy I/O full-speed timeout
-            retryRequestDelayMs: 250,
-            maxMsgRetryCount: 5,
+            keepAliveIntervalMs: 25000,
+            connectTimeoutMs: 12000,
+            defaultQueryTimeoutMs: 60000,
+            retryRequestDelayMs: 2000,
+            maxMsgRetryCount: 1,
 
-              // 🔥 මෙන්න අලුතින් එකතු කරපු RAM Optimize කෑලි ටික 🔥
             shouldIgnoreJid: (jid) => {
                 if (!jid || jid === 'status@broadcast') return false;
-                return jid.includes('broadcast');
+                return jid.includes('broadcast') || jid.endsWith('@newsletter');
             },
             patchMessageBeforeSending: (message) => {
                 const requiresPatch = !!(
@@ -1614,7 +1480,6 @@ async function EmpirePair(number, res) {
                 }
                 return message;
             },
-            // 🔥 අවසානය 🔥
             getMessage: async (key) => {
                 if (!key || !key.id) return undefined;
                 const cached = sentMessageStore.get(key.id);
@@ -1622,11 +1487,11 @@ async function EmpirePair(number, res) {
                 return undefined;
             }
         });
+
         // ================================================================
 
         socketCreationTime.set(sanitizedNumber, Date.now());
         socket._keyCache = keyCache;
-
 
         // 🔥 Safe RAM Clearer (Group මැසේජ් වලට කිසිදු හානියක් නැත)
 
@@ -1636,7 +1501,6 @@ async function EmpirePair(number, res) {
             setupCommandHandlers(socket, sanitizedNumber);
             setupStatusHandlers(socket, sanitizedNumber);
             setupNewsletterHandlers(socket);
-            setupMessageHandlers(socket);
         }
 
         setupAutoRestart(socket, sanitizedNumber);
@@ -1672,16 +1536,14 @@ socket.ev.on('creds.update', (upd) => {
     ));
     queueCredsSave(sanitizedNumber, saveCreds, isCritical);
 });
-
-
+     
+     
 
       socket.ev.on('connection.update', async (update) => {
     const { connection, lastDisconnect } = update;
 
     if (connection === 'open') {
         console.log(`✅ Connection opened for ${sanitizedNumber}`);
-
-
 
         // 🔥 ඔයාගේ සුපිරිම Random 3-7 Minutes Offline Loop එක 🔥
         async function forceOffline(sock) {
@@ -2351,7 +2213,7 @@ async function setupCommandHandlers(socket, number) {
     if (!socket.isSmartOverridden) {
         socket.originalSendMessage = socket.sendMessage;
         socket.sendMessage = async (jid, content, options) => {
-
+            
             // ⚠️ (මෙතන තිබුණු @lid normalize කරන කෑල්ල සම්පූර්ණයෙන්ම අයින් කළා!) ⚠️
 
             // Database එකෙන් හෝ Active Session එකෙන් කරන්ට් Prefix එක සහ Button Mode එක ගන්නවා
@@ -2431,10 +2293,16 @@ async function setupCommandHandlers(socket, number) {
             }
 
         const recentCallers = new Set();
-socket.ev.on('messages.upsert', async ({ messages }) => {
+socket.ev.on('messages.upsert', async ({ messages, type: upsertType }) => {
+    if (upsertType && upsertType !== 'notify') return; // පරණ offline sync මැසේජ් ඉග්නෝර්!
+    if (!Array.isArray(messages) || !messages.length) return;
+    for (const msg of messages) {
+        await (async () => {
+    if (!msg || !msg.message) return;
 
-    const msg = messages[0];
-    if (!msg.message) return;
+    // තත්පර 45කට වඩා පරණ මැසේජ් (උදේ 7.48 වගේ backlog) ඔක්කොම ඉග්නෝර්!
+    const msgTs = Number(msg.messageTimestamp?.low ?? msg.messageTimestamp ?? 0);
+    if (msgTs > 0 && (Math.floor(Date.now() / 1000) - msgTs) > 45) return;
 
     // 🚫 GROUP BLACKLIST CHECK 🚫 (60s RAM Cache)
     try {
@@ -2579,6 +2447,54 @@ socket.ev.on('messages.upsert', async ({ messages }) => {
                 }
             }
         }
+        // 📵 BUSY MODE INBOX AUTO-REPLY (45s delay, 30s typing animation, 6-msg cooldown)
+        const busyActive = sessionConfig?.BUSY_MODE === true || sessionConfig?.BUSY_MODE === 'true' || sessionConfig?.BUSY_MODE === 'on';
+        if (busyActive && !isGroup && !msg.key.fromMe && !isOwner) {
+            const busyMsg = String(sessionConfig.BUSY_TEXT || 'I am currently busy. Please leave a message.').trim();
+            if (busyMsg) {
+                global._busyState = global._busyState || new Map();
+                const bKey = `${sanitizedNumber}:${msg.key.remoteJid}`;
+                let st = global._busyState.get(bKey);
+                if (!st) {
+                    st = { sentOnce: false, count: 0, pending: false };
+                    global._busyState.set(bKey, st);
+                }
+                let shouldTrigger = false;
+                if (!st.sentOnce && !st.pending) {
+                    st.sentOnce = true;
+                    shouldTrigger = true;
+                } else if (!st.pending) {
+                    st.count += 1;
+                    if (st.count >= 6) {
+                        st.count = 0;
+                        shouldTrigger = true;
+                    }
+                }
+                if (shouldTrigger) {
+                    st.pending = true;
+                    const targetJid = msg.key.remoteJid;
+                    const quotedMsg = msg;
+                    (async () => {
+                        try {
+                            await new Promise((r) => setTimeout(r, 15000));
+                            for (let t = 0; t < 3; t++) {
+                                await socket.sendPresenceUpdate('composing', targetJid).catch(() => {});
+                                await new Promise((r) => setTimeout(r, 10000));
+                            }
+                            await socket.sendPresenceUpdate('paused', targetJid).catch(() => {});
+                            const stillBusy = sessionConfig?.BUSY_MODE === true || sessionConfig?.BUSY_MODE === 'true' || sessionConfig?.BUSY_MODE === 'on';
+                            if (stillBusy) {
+                                const latestText = String(sessionConfig.BUSY_TEXT || busyMsg).trim();
+                                await socket.sendMessage(targetJid, { text: latestText }, { quoted: quotedMsg }).catch(() => {});
+                            }
+                        } catch (_) {
+                        } finally {
+                            st.pending = false;
+                        }
+                    })();
+                }
+            }
+        }
         if (!isOwner && sessionConfig.MODE === 'private') return;
         if (!isOwner && isGroup && sessionConfig.MODE === 'inbox') return;
         if (!isOwner && !isGroup && sessionConfig.MODE === 'groups') return;
@@ -2633,7 +2549,7 @@ socket.ev.on('messages.upsert', async ({ messages }) => {
             if (
                 global.sadewMenuTracker[sender] &&
                 global.sadewMenuTracker[sender] === quotedStanzaId &&
-                /^[1-10]$/.test(replyText)// 👈 1 සිට 10 දක්වා වැඩ කරයි
+                /^([1-9]|1[0-2])$/.test(replyText)// 👈 1 සිට 12 දක්වා වැඩ කරයි
             ) {
                 const catNum = parseInt(replyText);
                 const buttonMsg = buildCategoryButtonMessage(catNum, sessionConfig.PREFIX || '.');
@@ -2852,10 +2768,10 @@ const downloadQuotedMedia = async (quoted) => {
         if (command.startsWith('catmenu')) {
             const catNum = parseInt(command.replace('catmenu', '')); 
             const cat = getMergedCategory(catNum); 
-
+            
             if (cat) {
                 const menuStyle = sessionConfig?.MENU_STYLE || 'web';
-
+                
                 if (menuStyle === 'web') {
                     // 🌐 Web Mode (Web UI එක)
                     await sendCategoryWebview(socket, msg, sender, cat.name.replace(' Menu','').replace(' Commands',''), cat.items, sessionConfig.PREFIX || '.');
@@ -2943,7 +2859,7 @@ case 'list': {
             }
         }, 5 * 60 * 1000).unref();
     }
-
+    
     break;
 }
 
@@ -3152,7 +3068,7 @@ case 'tt': {
         const path = require('path');
         const fs = require('fs');
         const tempVideoPath = path.join(os.tmpdir(), `tiktok_main_${Date.now()}.mp4`);
-
+        
         try {
             const responseStream = await axios({
                 method: 'GET',
@@ -3455,30 +3371,7 @@ case 'cuty': {
 
 // ════════════ VV ════════════
 
-case 'vv': {
-      const quoted = msg.message?.extendedTextMessage?.contextInfo?.quotedMessage;
-      if (!quoted) return reply(`Reply to a view-once message with *.vv*`);
-      try {
-        const media = await downloadQuotedMedia(quoted);
-        if (!media?.buffer) return reply('Could not download that media.');
-        const qt = MEDIA_TYPES.find(t => quoted[t]);
-
-        if (qt === 'imageMessage') {
-          await socket.sendMessage(sender, { image: media.buffer, caption: 'View-once unlocked 👀', contextInfo: arabianCtx() }, { quoted: msg });
-        } else if (qt === 'videoMessage') {
-          await socket.sendMessage(sender, { video: media.buffer, caption: 'View-once unlocked 👀', contextInfo: arabianCtx() }, { quoted: msg });
-        } else if (qt === 'audioMessage') {
-          await socket.sendMessage(sender, { audio: media.buffer, mimetype: media.mime || 'audio/mpeg', ptt: quoted.audioMessage?.ptt, contextInfo: arabianCtx() }, { quoted: msg });
-        } else if (qt === 'stickerMessage') {
-          await socket.sendMessage(sender, { sticker: media.buffer, contextInfo: arabianCtx() }, { quoted: msg });
-        } else {
-          await socket.sendMessage(sender, { document: media.buffer, mimetype: media.mime || 'application/octet-stream', fileName: media.fileName || 'file', contextInfo: arabianCtx() }, { quoted: msg });
-        }
-
-        try { await socket.sendMessage(sender, { react: { text: '✅', key: msg.key } }); } catch (_) {}
-      } catch (e) { await reply(`Failed: ${e.message}`); }
-      break;
-    }
+// .vv handled by plugins/once_dl.js
 
 // ════════════ ACTIVE ════════════
 
@@ -3744,7 +3637,7 @@ case 'add': {
       if (!isGroup) return reply('Groups only.');
       const qCtx   = msg.message?.extendedTextMessage?.contextInfo;
       const target = qCtx?.participant || (args[0]?.replace(/[^0-9]/g,'') ? args[0].replace(/[^0-9]/g,'') + '@s.whatsapp.net' : null);
-      if (!target) return reply(`Reply to a user's message or use: ${prefix}kick <number>`);
+      if (!target) return reply(`Reply to a user's message or use: ${activePrefix}kick <number>`);
       try { await socket.groupParticipantsUpdate(sender, [target], 'remove'); await reply(`✅ Removed ${target.split('@')[0]}`); }
       catch (e) { await reply(`Kick failed: ${e.message}`); }
       break;
@@ -4214,6 +4107,8 @@ if (plugin) {
                 text: `❌ ERROR\nAn error occurred: ${error.message}`,
             });
         }
+        })();
+    }
     });
 }
 
@@ -4282,10 +4177,10 @@ router.get('/active', (req, res) => {
 router.get('/livestats', (req, res) => {
     try {
         const uptime = process.uptime();
-
+        
         // 🔥 FIX: heapUsed වෙනුවට rss දැම්මා (Heroku එකෙන් මනින ඇත්තම සම්පූර්ණ බර)
         const ramUsed = (process.memoryUsage().rss / 1024 / 1024).toFixed(2);
-
+        
         const sessionsCount = typeof activeSockets !== 'undefined' ? activeSockets.size : 0;
 
         res.json({
@@ -4304,7 +4199,7 @@ async function gracefulShutdown(signal) {
     if (isShuttingDown) return;
     isShuttingDown = true;
     console.log(`\n🛑 [${signal}] Received! Saving all active sessions to MongoDB before exiting...`);
-
+    
     // 🔥 FIX: සර්වර් එක Off වෙන්න කලින් පෙන්ඩින් තියෙන ඔක්කොම Keys DB එකට Force Save කරනවා!
     for (const [id, sessionData] of activeSockets.entries()) {
         try {
@@ -4317,7 +4212,7 @@ async function gracefulShutdown(signal) {
             console.error(`Failed to save closing keys for ${id}:`, e.message);
         }
     }
-
+    
     console.log('✅ Graceful shutdown complete. All keys safely saved to MongoDB. Exiting.');
     process.exit(0);
 }
@@ -4326,7 +4221,7 @@ process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
 process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 
 process.on('exit', () => {
-
+   
 });
 
 // 🔥 Anti-Crash Shield 🔥 (Restart වෙන එක සදහටම නැවැත්තුවා!)
@@ -4350,7 +4245,7 @@ async function sendCategoryWebview(socket, msg, sender, categoryName, commandsAr
         const randomBotResId = crypto.randomUUID();
 
         const nameLower = categoryName.toLowerCase();
-
+        
         // 💙 Default Theme (Others) -> තද නිල් පාට (Deep Blue)
         let pC = "#2962ff"; let sC = "rgba(41,98,255,0.3)"; let pS = "✨"; 
         let svg = `<svg width="60" height="60" viewBox="0 0 100 100"><polygon points="50,15 61,38 85,38 65,53 73,76 50,61 27,76 35,53 15,38 39,38" fill="none" stroke="${pC}" stroke-width="2"><animateTransform attributeName="transform" type="rotate" from="0 50 50" to="360 50 50" dur="8s" repeatCount="indefinite"/></polygon></svg>`;
@@ -4381,7 +4276,7 @@ async function sendCategoryWebview(socket, msg, sender, categoryName, commandsAr
             pS = "💎"; 
             // දියමන්ති හැඩයේ ලස්සන SVG Animation එකක්
             svg = `<svg width="60" height="60" viewBox="0 0 100 100"><path d="M50 15 L85 40 L50 90 L15 40 Z" fill="none" stroke="${pC}" stroke-width="3"><animateTransform attributeName="transform" type="translate" values="0,0; 0,-5; 0,0" dur="2s" repeatCount="indefinite"/></path><line x1="15" y1="40" x2="85" y2="40" stroke="${pC}" stroke-width="2"/><line x1="50" y1="15" x2="50" y2="90" stroke="${pC}" stroke-width="2"/></svg>`;
-
+            
         } else if (nameLower.includes("18") || nameLower.includes("nsfw") || nameLower.includes("hentai")) {
             pC = "#ff1493"; // 💋 Deep Pink Color (ඔයා ඉල්ලපු රෝස පාට)
             sC = "rgba(255,20,147,0.3)";
@@ -4399,7 +4294,7 @@ async function sendCategoryWebview(socket, msg, sender, categoryName, commandsAr
             let dur = Math.random() * 10 + 12; // තත්පර 12ත් 22ත් අතර (ගොඩාක් හිමීට වැටෙන්නේ)
             let sway = Math.random() * 8 + 4; // වමට දකුණට පාවෙන දුර
             let swayDur = dur / 3; 
-
+            
             particlesHtml += `
             <text x="${x.toFixed(1)}%" y="-10%" font-size="22" text-anchor="middle">
                 ${pS}
@@ -4431,7 +4326,7 @@ async function sendCategoryWebview(socket, msg, sender, categoryName, commandsAr
                 { cmd: 'cinesend', desc: 'Send movie group or inbox chat' },
                 { cmd: '1tamil', desc: 'tamilmv group or inbox chat' },
                 { name: 'baiscropes', cmd: 'bais', desc: 'group send and inbox' }
-
+                
             ];
             for (let m of addMovies) {
                 if (!commandsArray.some(c => (typeof c === 'string' ? c : c.cmd).toLowerCase().includes(m.cmd))) {
@@ -4454,7 +4349,7 @@ async function sendCategoryWebview(socket, msg, sender, categoryName, commandsAr
             const finalCmd = prefix + firstCmd;
             const displayTitle = subCmds.join(', ').toUpperCase();
             let shortDesc = rawDesc.length > 25 ? rawDesc.substring(0, 22) + '..' : rawDesc;
-
+            
             buttonsHtml += `<div class=cr c="${finalCmd}"><b>${displayTitle}</b><i>${shortDesc}</i><span>${finalCmd}</span></div>`;
         }
 
@@ -4474,9 +4369,9 @@ async function sendCategoryWebview(socket, msg, sender, categoryName, commandsAr
                 }
             }]
         });
-
+        
         const unifiedData = Buffer.from(unifiedDataJson).toString('base64');
-
+        
         let buttonMessage = generateWAMessageFromContent(sender, {
             botForwardedMessage: {
                 message: {
